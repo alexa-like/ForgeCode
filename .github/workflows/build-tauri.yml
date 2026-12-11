@@ -67,7 +67,7 @@ jobs:
 
       - name: Install Dependencies & Build Web Assets
         run: |
-          npm install
+          npm ci --legacy-peer-deps
           npm run build
 
       - name: Build Tauri v2 Desktop Binaries
