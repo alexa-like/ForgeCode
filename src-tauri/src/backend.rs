@@ -1216,6 +1216,115 @@ fn execute_agent_tool(
     }
 }
 
+fn parse_single_tool_call_value(val: &Value) -> Option<(String, Value)> {
+    let name = val
+        .get("name")
+        .or_else(|| val.get("function").and_then(|f| f.get("name")))
+        .or_else(|| val.get("tool"))
+        .and_then(|v| v.as_str())?;
+
+    let valid_tools = ["read_file", "propose_file_edit", "run_terminal", "Read", "Edit", "Bash"];
+    if !valid_tools.contains(&name) {
+        return None;
+    }
+
+    let normalized_name = match name {
+        "Read" => "read_file",
+        "Edit" => "propose_file_edit",
+        "Bash" => "run_terminal",
+        other => other,
+    };
+
+    let args = val
+        .get("arguments")
+        .or_else(|| val.get("parameters"))
+        .or_else(|| val.get("input"))
+        .or_else(|| val.get("function").and_then(|f| f.get("arguments")))
+        .cloned()
+        .unwrap_or(json!({}));
+
+    let resolved_args = if let Some(arg_str) = args.as_str() {
+        serde_json::from_str::<Value>(arg_str).unwrap_or(json!({}))
+    } else {
+        args
+    };
+
+    Some((normalized_name.to_string(), resolved_args))
+}
+
+fn extract_tool_calls_from_text(raw: &str) -> Vec<(String, Value)> {
+    let mut results = Vec::new();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return results;
+    }
+
+    // 1. Tagged <tool_call>...</tool_call>
+    if let Some(start_tag) = trimmed.find("<tool_call>") {
+        let after_start = &trimmed[start_tag + 11..];
+        let end_idx = after_start.find("</tool_call>").unwrap_or(after_start.len());
+        let inner = after_start[..end_idx].trim();
+        if let Ok(val) = serde_json::from_str::<Value>(inner) {
+            if let Some(call) = parse_single_tool_call_value(&val) {
+                results.push(call);
+                return results;
+            }
+        }
+    }
+
+    // 2. Codeblocks ```json ... ```
+    if let Some(start_block) = trimmed.find("```") {
+        let after_tick = &trimmed[start_block + 3..];
+        let after_lang = if let Some(stripped) = after_tick.strip_prefix("json") {
+            stripped
+        } else {
+            after_tick
+        };
+        if let Some(end_tick) = after_lang.find("```") {
+            let inner = after_lang[..end_tick].trim();
+            if let Ok(val) = serde_json::from_str::<Value>(inner) {
+                if let Some(call) = parse_single_tool_call_value(&val) {
+                    results.push(call);
+                    return results;
+                }
+            }
+        }
+    }
+
+    // 3. Direct JSON object: e.g. {"name": "read_file", ...}
+    if let Some(first_brace) = trimmed.find('{') {
+        if let Some(last_brace) = trimmed.rfind('}') {
+            if last_brace > first_brace {
+                let candidate = &trimmed[first_brace..=last_brace];
+                if let Ok(val) = serde_json::from_str::<Value>(candidate) {
+                    if let Some(call) = parse_single_tool_call_value(&val) {
+                        results.push(call);
+                        return results;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Direct JSON array: [{"name": ...}]
+    if let Some(first_bracket) = trimmed.find('[') {
+        if let Some(last_bracket) = trimmed.rfind(']') {
+            if last_bracket > first_bracket {
+                let candidate = &trimmed[first_bracket..=last_bracket];
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(candidate) {
+                    for item in &arr {
+                        if let Some(call) = parse_single_tool_call_value(item) {
+                            results.push(call);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    results
+}
+
 fn run_ollama_native_chat(
     root_opt: Option<&Path>,
     effective_ollama_url: &str,
@@ -1224,65 +1333,76 @@ fn run_ollama_native_chat(
     sampling: SamplingParams,
     system_prompt: &str,
     prompt: &str,
+    history: Option<&[Value]>,
     auto_apply: bool,
     auto_run_terminal: bool,
     tx: &mpsc::Sender<Vec<u8>>,
 ) {
     send_sse(
         tx,
-        json!({ "type": "mode", "label": format!("Ollama Stream API ({chosen_model})") }),
+        json!({ "type": "mode", "label": format!("Ollama Native Chat ({chosen_model})") }),
     );
 
-    let tools = json!([
-        {
+    let mut tools = Vec::new();
+    if root_opt.is_some() {
+        tools.push(json!({
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a file inside the project workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "path": { "type": "string" } },
-                    "required": ["path"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "propose_file_edit",
-                "description": "Propose or write the complete updated content for a file in the workspace.",
+                "description": "Read a file inside the open project workspace. Only call this when you need to read a specific file for the user request. Never call for greetings or conversational chit-chat.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string" },
-                        "content": { "type": "string" },
-                        "summary": { "type": "string" }
+                        "path": { "type": "string", "description": "Relative file path inside the workspace" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "propose_file_edit",
+                "description": "Propose or write complete updated content for a file in the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative file path" },
+                        "content": { "type": "string", "description": "Full new file content" },
+                        "summary": { "type": "string", "description": "Short summary of changes" }
                     },
                     "required": ["path", "content", "summary"]
                 }
             }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "run_terminal",
-                "description": "Run a shell/terminal command in the workspace root.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string" },
-                        "reason": { "type": "string" }
-                    },
-                    "required": ["command"]
-                }
+        }));
+    }
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "run_terminal",
+            "description": "Run a shell/terminal command in the workspace directory (e.g. npm test, git status, ollama list).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command to run" },
+                    "reason": { "type": "string", "description": "Why this command is needed" }
+                },
+                "required": ["command"]
             }
         }
-    ]);
+    }));
 
-    let mut messages = vec![
-        json!({ "role": "system", "content": system_prompt }),
-        json!({ "role": "user", "content": prompt }),
-    ];
+    let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
+    if let Some(hist) = history {
+        for m in hist {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            if (role == "user" || role == "assistant") && !content.trim().is_empty() {
+                messages.push(json!({ "role": role, "content": content }));
+            }
+        }
+    }
+    messages.push(json!({ "role": "user", "content": prompt }));
 
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(120))
@@ -1314,7 +1434,9 @@ fn run_ollama_native_chat(
         };
 
         let mut full_content = String::new();
-        let mut tool_calls: Vec<Value> = Vec::new();
+        let mut native_tool_calls: Vec<Value> = Vec::new();
+        let mut is_buffering_tool_call = false;
+        let mut checked_tool_call_start = false;
         let reader = BufReader::new(resp.into_reader());
 
         for line in reader.lines().map_while(Result::ok) {
@@ -1326,15 +1448,32 @@ fn run_ollama_native_chat(
                 continue;
             };
             if let Some(msg) = chunk.get("message") {
+                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        native_tool_calls.push(tc.clone());
+                    }
+                }
                 if let Some(txt) = msg.get("content").and_then(|v| v.as_str()) {
                     if !txt.is_empty() {
                         full_content.push_str(txt);
-                        send_sse(tx, json!({ "type": "text_delta", "delta": txt }));
-                    }
-                }
-                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
-                    for tc in tcs {
-                        tool_calls.push(tc.clone());
+
+                        if !checked_tool_call_start {
+                            let head = full_content.trim_start();
+                            if !head.is_empty() {
+                                checked_tool_call_start = true;
+                                if head.starts_with('{')
+                                    || head.starts_with("<tool_call")
+                                    || head.starts_with("```json")
+                                    || head.starts_with('[')
+                                {
+                                    is_buffering_tool_call = true;
+                                }
+                            }
+                        }
+
+                        if !is_buffering_tool_call {
+                            send_sse(tx, json!({ "type": "text_delta", "delta": txt }));
+                        }
                     }
                 }
             }
@@ -1343,180 +1482,62 @@ fn run_ollama_native_chat(
             }
         }
 
-        if tool_calls.is_empty() {
+        let mut final_tool_calls: Vec<(String, Value)> = Vec::new();
+        for ntc in native_tool_calls {
+            let name = ntc
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| ntc.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let args = ntc
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .or_else(|| ntc.get("arguments"))
+                .cloned()
+                .unwrap_or(json!({}));
+            if !name.is_empty() {
+                final_tool_calls.push((name, args));
+            }
+        }
+
+        if final_tool_calls.is_empty() {
+            let extracted = extract_tool_calls_from_text(&full_content);
+            if !extracted.is_empty() {
+                final_tool_calls = extracted;
+            }
+        }
+
+        if is_buffering_tool_call && final_tool_calls.is_empty() && !full_content.is_empty() {
+            send_sse(tx, json!({ "type": "text_delta", "delta": full_content }));
+        }
+
+        if final_tool_calls.is_empty() {
             break;
         }
 
-        messages.push(json!({
-            "role": "assistant",
-            "content": full_content,
-            "tool_calls": tool_calls
-        }));
-        for call in tool_calls {
-            let func = call.get("function").cloned().unwrap_or(json!({}));
-            let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = func.get("arguments").cloned().unwrap_or(json!({}));
-            let out = execute_agent_tool(root_opt, name, &args, auto_apply, auto_run_terminal, tx)
+        let mut tool_results_for_model = Vec::new();
+        for (name, args) in &final_tool_calls {
+            let out = execute_agent_tool(root_opt, name, args, auto_apply, auto_run_terminal, tx)
                 .unwrap_or_else(|e| format!("Error: {e}"));
-            messages.push(json!({
+            tool_results_for_model.push(json!({
                 "role": "tool",
                 "content": out
             }));
         }
+
+        let assistant_msg = json!({
+            "role": "assistant",
+            "content": full_content
+        });
+        messages.push(assistant_msg);
+        for tr in tool_results_for_model {
+            messages.push(tr);
+        }
     }
 }
 
-struct StreamedBlock {
-    kind: String,
-    text: String,
-    tool_id: String,
-    tool_name: String,
-    input_json: String,
-}
-
-fn parse_anthropic_sse_response(
-    resp: ureq::Response,
-    tx: &mpsc::Sender<Vec<u8>>,
-) -> Result<(Vec<Value>, String, bool), String> {
-    let content_type = resp
-        .header("Content-Type")
-        .unwrap_or("")
-        .to_lowercase();
-
-    if content_type.contains("application/json") {
-        let val = resp
-            .into_json::<Value>()
-            .map_err(|e| format!("Invalid JSON from Ollama /v1/messages: {e}"))?;
-        let blocks = val
-            .get("content")
-            .and_then(|c| c.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let stop_reason = val
-            .get("stop_reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        return Ok((blocks, stop_reason, false));
-    }
-
-    let mut blocks_map: HashMap<usize, StreamedBlock> = HashMap::new();
-    let mut stop_reason = String::new();
-    let reader = BufReader::new(resp.into_reader());
-
-    for line in reader.lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if !trimmed.starts_with("data:") {
-            continue;
-        }
-        let payload = trimmed.trim_start_matches("data:").trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
-        let Ok(ev) = serde_json::from_str::<Value>(payload) else {
-            continue;
-        };
-        let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if ev_type == "content_block_start" {
-            let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let cb = ev.get("content_block").cloned().unwrap_or(json!({}));
-            let kind = cb
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("text")
-                .to_string();
-            let initial_text = cb
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if !initial_text.is_empty() {
-                send_sse(tx, json!({ "type": "text_delta", "delta": initial_text }));
-            }
-            let tool_id = cb
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let tool_name = cb
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            blocks_map.insert(
-                idx,
-                StreamedBlock {
-                    kind,
-                    text: initial_text,
-                    tool_id,
-                    tool_name,
-                    input_json: String::new(),
-                },
-            );
-        } else if ev_type == "content_block_delta" {
-            let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let delta = ev.get("delta").cloned().unwrap_or(json!({}));
-            let d_type = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if d_type == "text_delta" {
-                if let Some(txt) = delta.get("text").and_then(|v| v.as_str()) {
-                    if !txt.is_empty() {
-                        send_sse(tx, json!({ "type": "text_delta", "delta": txt }));
-                        let entry = blocks_map.entry(idx).or_insert_with(|| StreamedBlock {
-                            kind: "text".to_string(),
-                            text: String::new(),
-                            tool_id: String::new(),
-                            tool_name: String::new(),
-                            input_json: String::new(),
-                        });
-                        entry.text.push_str(txt);
-                    }
-                }
-            } else if d_type == "input_json_delta" {
-                if let Some(part) = delta.get("partial_json").and_then(|v| v.as_str()) {
-                    if let Some(entry) = blocks_map.get_mut(&idx) {
-                        entry.input_json.push_str(part);
-                    }
-                }
-            }
-        } else if ev_type == "message_delta" {
-            if let Some(sr) = ev
-                .get("delta")
-                .and_then(|d| d.get("stop_reason"))
-                .and_then(|v| v.as_str())
-            {
-                stop_reason = sr.to_string();
-            }
-        }
-    }
-
-    let mut keys: Vec<usize> = blocks_map.keys().copied().collect();
-    keys.sort_unstable();
-    let mut blocks = Vec::new();
-    for k in keys {
-        if let Some(b) = blocks_map.remove(&k) {
-            if b.kind == "tool_use" {
-                let parsed_input = if b.input_json.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str::<Value>(&b.input_json).unwrap_or(json!({}))
-                };
-                blocks.push(json!({
-                    "type": "tool_use",
-                    "id": b.tool_id,
-                    "name": b.tool_name,
-                    "input": parsed_input
-                }));
-            } else {
-                blocks.push(json!({
-                    "type": "text",
-                    "text": b.text
-                }));
-            }
-        }
-    }
-
-    Ok((blocks, stop_reason, true))
-}
 
 fn run_agent_stream(
     root_opt: Option<PathBuf>,
@@ -1682,26 +1703,23 @@ fn run_agent_stream(
         return;
     }
 
-    send_sse(
-        &tx,
-        json!({ "type": "mode", "label": format!("Anthropic Stream -> Ollama ({chosen_model})") }),
-    );
+    let history = body.get("history").and_then(|v| v.as_array());
 
     let workspace_line = match root_opt.as_deref() {
         Some(r) => format!(
-            "operating strictly inside {}.\nProject files:\n{}",
+            "Workspace folder: {}\nProject files in workspace:\n{}",
             r.to_string_lossy(),
-            file_list.join("\n")
+            if file_list.is_empty() { "(empty workspace folder)".to_string() } else { file_list.join("\n") }
         ),
-        None => "No project folder is currently open. You can still answer questions or propose terminal commands.".to_string(),
+        None => "No project workspace folder is open. If the user wants to read or edit code, advise them to click 'Open Project Folder' in the sidebar.".to_string(),
     };
 
     let system_prompt = format!(
-        "You are ForgeCode Local, an offline coding assistant {}.\n{}\n{}\nUse tools to read files, propose edits, or run terminal commands inside the workspace.",
+        "You are ForgeCode Local, an offline software development assistant.\n{}\n{}\n{}\n\nRULES:\n1. GREETINGS & CASUAL CHAT: If the user says 'hello', 'hi', 'how are you', or asks a general question, reply directly with friendly, helpful plain text. DO NOT invoke any tools for greetings or general conversation.\n2. TOOL USAGE: Only invoke a tool when the user's task specifically requires reading, modifying, or executing files in the workspace.\n3. NO GUESSING: Do not assume or guess filenames like 'README.md' unless they appear in the Project files list above or the user explicitly asks for them.\n4. FORMAT: Never output raw JSON tool calls (like '{{\"name\": ...}}') in your message text. Always invoke tools properly.",
         workspace_line,
         active_file
             .as_ref()
-            .map(|f| format!("Active file in editor: {f}"))
+            .map(|f| format!("Active editor file: {f}"))
             .unwrap_or_default(),
         if rag_context.is_empty() {
             String::new()
@@ -1710,143 +1728,19 @@ fn run_agent_stream(
         }
     );
 
-    let tools = json!([
-        {
-            "name": "read_file",
-            "description": "Read a file inside the project workspace.",
-            "input_schema": {
-                "type": "object",
-                "properties": { "path": { "type": "string" } },
-                "required": ["path"]
-            }
-        },
-        {
-            "name": "propose_file_edit",
-            "description": "Propose or write the complete updated content for a file in the workspace.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "content": { "type": "string" },
-                    "summary": { "type": "string" }
-                },
-                "required": ["path", "content", "summary"]
-            }
-        },
-        {
-            "name": "run_terminal",
-            "description": "Run a shell/terminal command in the workspace root to build, test, or execute code.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string" },
-                    "reason": { "type": "string" }
-                },
-                "required": ["command"]
-            }
-        }
-    ]);
-
-    let mut messages = vec![json!({ "role": "user", "content": prompt })];
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(120))
-        .build();
-    let endpoint = format!("{}/v1/messages", effective_ollama_url.trim_end_matches('/'));
-
-    for turn in 0..5 {
-        let req_body = json!({
-            "model": chosen_model,
-            "max_tokens": 4096,
-            "temperature": sampling.temperature,
-            "top_p": sampling.top_p,
-            "stream": true,
-            "system": system_prompt,
-            "tools": tools,
-            "messages": messages,
-        });
-
-        let resp = match agent
-            .post(&endpoint)
-            .set("x-api-key", "ollama")
-            .set("anthropic-version", "2023-06-01")
-            .send_json(req_body)
-        {
-            Ok(r) => r,
-            Err(ureq::Error::Status(404, _)) if turn == 0 => {
-                run_ollama_native_chat(
-                    root_opt.as_deref(),
-                    &effective_ollama_url,
-                    &chosen_model,
-                    context_len,
-                    sampling,
-                    &system_prompt,
-                    &prompt,
-                    auto_apply,
-                    auto_run_terminal,
-                    &tx,
-                );
-                break;
-            }
-            Err(e) => {
-                send_sse(&tx, json!({ "type": "error", "message": format!("Ollama error: {e}") }));
-                break;
-            }
-        };
-
-        let (content_blocks, stop_reason, already_streamed) =
-            match parse_anthropic_sse_response(resp, &tx) {
-                Ok(parsed) => parsed,
-                Err(err_msg) => {
-                    send_sse(&tx, json!({ "type": "error", "message": err_msg }));
-                    break;
-                }
-            };
-
-        let mut tool_results = Vec::new();
-        for block in &content_blocks {
-            let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if btype == "text" && !already_streamed {
-                if let Some(txt) = block.get("text").and_then(|v| v.as_str()) {
-                    send_sse(&tx, json!({ "type": "text_delta", "delta": txt }));
-                }
-            } else if btype == "tool_use" {
-                let tool_id = block.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let input = block.get("input").cloned().unwrap_or(json!({}));
-
-                match execute_agent_tool(
-                    root_opt.as_deref(),
-                    name,
-                    &input,
-                    auto_apply,
-                    auto_run_terminal,
-                    &tx,
-                ) {
-                    Ok(out) => {
-                        tool_results.push(json!({
-                            "type": "tool_result",
-                            "tool_use_id": tool_id,
-                            "content": out
-                        }));
-                    }
-                    Err(err_msg) => {
-                        tool_results.push(json!({
-                            "type": "tool_result",
-                            "tool_use_id": tool_id,
-                            "content": err_msg,
-                            "is_error": true
-                        }));
-                    }
-                }
-            }
-        }
-
-        if tool_results.is_empty() || stop_reason == "end_turn" {
-            break;
-        }
-        messages.push(json!({ "role": "assistant", "content": content_blocks }));
-        messages.push(json!({ "role": "user", "content": tool_results }));
-    }
+    run_ollama_native_chat(
+        root_opt.as_deref(),
+        &effective_ollama_url,
+        &chosen_model,
+        context_len,
+        sampling,
+        &system_prompt,
+        &prompt,
+        history.map(|v| v.as_slice()),
+        auto_apply,
+        auto_run_terminal,
+        &tx,
+    );
 
     send_sse(&tx, json!({ "type": "done" }));
 }

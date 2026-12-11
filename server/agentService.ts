@@ -3,8 +3,6 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
-import Anthropic from '@anthropic-ai/sdk';
-import { query } from '@anthropic-ai/claude-agent-sdk';
 import type {
   AgentToolTrace,
   DiffProposal,
@@ -319,300 +317,603 @@ function toRelWorkspacePath(rawPath: string, workspaceRoot: string): string {
   return path.relative(workspaceRoot, resolved).split(path.sep).join('/');
 }
 
-async function runAnthropicSdkDirectFallback(
+export function parseSingleToolCallValue(val: unknown): {
+  name: string;
+  args: Record<string, unknown>;
+} | null {
+  if (!val || typeof val !== 'object') return null;
+  const obj = val as Record<string, unknown>;
+  const rawName =
+    obj.name ||
+    (obj.function && typeof obj.function === 'object'
+      ? (obj.function as Record<string, unknown>).name
+      : null) ||
+    obj.tool;
+  if (!rawName || typeof rawName !== 'string') return null;
+
+  const validTools = ['read_file', 'propose_file_edit', 'run_terminal', 'Read', 'Edit', 'Bash'];
+  if (!validTools.includes(rawName)) return null;
+
+  const normalizedName =
+    rawName === 'Read'
+      ? 'read_file'
+      : rawName === 'Edit'
+        ? 'propose_file_edit'
+        : rawName === 'Bash'
+          ? 'run_terminal'
+          : rawName;
+
+  let rawArgs =
+    obj.arguments ||
+    obj.parameters ||
+    obj.input ||
+    (obj.function && typeof obj.function === 'object'
+      ? (obj.function as Record<string, unknown>).arguments
+      : null) ||
+    {};
+
+  if (typeof rawArgs === 'string') {
+    try {
+      rawArgs = JSON.parse(rawArgs);
+    } catch {
+      rawArgs = {};
+    }
+  }
+
+  return {
+    name: normalizedName,
+    args: typeof rawArgs === 'object' && rawArgs !== null ? (rawArgs as Record<string, unknown>) : {},
+  };
+}
+
+export function extractToolCallsFromText(
+  raw: string,
+): Array<{ name: string; args: Record<string, unknown> }> {
+  const results: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const trimmed = raw.trim();
+  if (!trimmed) return results;
+
+  // 1. Tagged <tool_call>...</tool_call>
+  const startTag = trimmed.indexOf('<tool_call>');
+  if (startTag !== -1) {
+    const afterStart = trimmed.slice(startTag + 11);
+    const endIdx = afterStart.indexOf('</tool_call>');
+    const inner = (endIdx !== -1 ? afterStart.slice(0, endIdx) : afterStart).trim();
+    try {
+      const parsed = JSON.parse(inner);
+      const call = parseSingleToolCallValue(parsed);
+      if (call) {
+        results.push(call);
+        return results;
+      }
+    } catch {
+      // Not valid json
+    }
+  }
+
+  // 2. Codeblocks ```json ... ```
+  const startBlock = trimmed.indexOf('```');
+  if (startBlock !== -1) {
+    let afterTick = trimmed.slice(startBlock + 3);
+    if (afterTick.startsWith('json')) {
+      afterTick = afterTick.slice(4);
+    }
+    const endTick = afterTick.indexOf('```');
+    const inner = (endTick !== -1 ? afterTick.slice(0, endTick) : afterTick).trim();
+    try {
+      const parsed = JSON.parse(inner);
+      const call = parseSingleToolCallValue(parsed);
+      if (call) {
+        results.push(call);
+        return results;
+      }
+    } catch {
+      // Not valid json
+    }
+  }
+
+  // 3. Direct JSON object: e.g. {"name": "read_file", ...}
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    const candidate = trimmed.slice(firstBrace, lastBrace + 1);
+    try {
+      const parsed = JSON.parse(candidate);
+      const call = parseSingleToolCallValue(parsed);
+      if (call) {
+        results.push(call);
+        return results;
+      }
+    } catch {
+      // Not valid json
+    }
+  }
+
+  // 4. Direct JSON array: [{"name": ...}]
+  const firstBracket = trimmed.indexOf('[');
+  const lastBracket = trimmed.lastIndexOf(']');
+  if (firstBracket !== -1 && lastBracket > firstBracket) {
+    const candidate = trimmed.slice(firstBracket, lastBracket + 1);
+    try {
+      const parsed = JSON.parse(candidate);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const call = parseSingleToolCallValue(item);
+          if (call) results.push(call);
+        }
+      }
+    } catch {
+      // Not valid json
+    }
+  }
+
+  return results;
+}
+
+async function executeAgentTool(
+  workspaceRoot: string | null,
+  name: string,
+  args: Record<string, unknown>,
+  autoApplyEdits: boolean,
+  autoRunTerminal: boolean,
+  emit: (event: AgentSseEvent) => void,
+): Promise<string> {
+  const traceId = crypto.randomUUID();
+
+  if (name === 'read_file') {
+    if (!workspaceRoot) {
+      return 'Error: No project folder is open. Ask the user to click "Open Project Folder" in the sidebar first.';
+    }
+    const targetPath = String(args.path || '');
+    emit({
+      type: 'tool_trace',
+      trace: {
+        id: traceId,
+        toolName: 'Read',
+        inputSummary: targetPath,
+        status: 'running',
+      },
+    });
+    try {
+      const file = readFileSafe(targetPath);
+      emit({
+        type: 'tool_trace',
+        trace: {
+          id: traceId,
+          toolName: 'Read',
+          inputSummary: targetPath,
+          status: 'completed',
+          outputSummary: `${file.size} bytes`,
+        },
+      });
+      return file.content;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Read error';
+      emit({
+        type: 'tool_trace',
+        trace: {
+          id: traceId,
+          toolName: 'Read',
+          inputSummary: targetPath,
+          status: 'error',
+          outputSummary: msg,
+        },
+      });
+      return `Error reading file ${targetPath}: ${msg}`;
+    }
+  }
+
+  if (name === 'propose_file_edit') {
+    if (!workspaceRoot) {
+      return 'Error: No project folder is open.';
+    }
+    const rawPath = String(args.path || '');
+    let relPath = '';
+    try {
+      relPath = toRelWorkspacePath(rawPath, workspaceRoot);
+    } catch {
+      return `Error: path escapes workspace boundary: ${rawPath}`;
+    }
+
+    let original = '';
+    try {
+      original = readFileSafe(relPath).content;
+    } catch {
+      original = '';
+    }
+
+    const proposed = String(args.content || '');
+    const summary = String(args.summary || `Update ${relPath}`);
+    const status = autoApplyEdits ? 'applied' : 'pending';
+
+    if (autoApplyEdits) {
+      writeFileSafe(relPath, proposed);
+    }
+
+    const proposal: DiffProposal = {
+      id: crypto.randomUUID(),
+      filePath: relPath,
+      originalContent: original,
+      proposedContent: proposed,
+      summary,
+      status,
+      createdAt: Date.now(),
+    };
+
+    emit({
+      type: 'tool_trace',
+      trace: {
+        id: traceId,
+        toolName: 'Edit',
+        inputSummary: relPath,
+        status: autoApplyEdits ? 'completed' : 'queued',
+        outputSummary: autoApplyEdits ? 'Applied to disk' : 'Queued in Diff Reviewer',
+      },
+    });
+    emit({ type: 'diff_proposal', proposal });
+
+    return autoApplyEdits
+      ? `Applied update to ${relPath} (${proposed.length} bytes written).`
+      : `Queued diff proposal for ${relPath} in ForgeCode Diff Reviewer for user approval.`;
+  }
+
+  if (name === 'run_terminal') {
+    const cmd = String(args.command || '');
+    const reason = String(args.reason || 'Run workspace terminal command');
+    const execCwd = workspaceRoot || os.homedir();
+
+    if (autoRunTerminal) {
+      emit({
+        type: 'tool_trace',
+        trace: {
+          id: traceId,
+          toolName: 'Bash',
+          inputSummary: cmd,
+          status: 'running',
+        },
+      });
+      const execRes = await runTerminalCommand(cmd, execCwd);
+      emit({
+        type: 'tool_trace',
+        trace: {
+          id: traceId,
+          toolName: 'Bash',
+          inputSummary: cmd,
+          status: execRes.exitCode === 0 ? 'completed' : 'error',
+          outputSummary: `exit ${execRes.exitCode ?? '?'}`,
+        },
+      });
+      emit({
+        type: 'terminal_proposal',
+        proposal: {
+          id: crypto.randomUUID(),
+          command: cmd,
+          reason,
+          status: 'executed',
+          stdout: execRes.stdout,
+          stderr: execRes.stderr,
+          exitCode: execRes.exitCode,
+          createdAt: Date.now(),
+        },
+      });
+      return `Exit ${execRes.exitCode}\nSTDOUT:\n${execRes.stdout}\nSTDERR:\n${execRes.stderr}`;
+    }
+
+    emit({
+      type: 'tool_trace',
+      trace: {
+        id: traceId,
+        toolName: 'Bash',
+        inputSummary: cmd,
+        status: 'queued',
+        outputSummary: 'Queued in PC Terminal',
+      },
+    });
+    emit({
+      type: 'terminal_proposal',
+      proposal: {
+        id: crypto.randomUUID(),
+        command: cmd,
+        reason,
+        status: 'pending',
+        createdAt: Date.now(),
+      },
+    });
+    return `Command "${cmd}" queued in ForgeCode PC Terminal tab for user review.`;
+  }
+
+  return `Unsupported tool: ${name}`;
+}
+
+async function runOllamaNativeChat(
   params: {
     prompt: string;
+    history?: Array<{ role: string; content: string }>;
     ollamaUrl: string;
     model: string;
+    contextLength: number;
     temperature: number;
     topP: number;
+    repeatPenalty: number;
     autoApplyEdits: boolean;
     autoRunTerminal: boolean;
     workspaceRoot: string | null;
+    activeFilePath?: string;
     ragContext: string;
+    abortSignal?: AbortSignal;
   },
   emit: (event: AgentSseEvent) => void,
 ): Promise<void> {
-  emit({ type: 'mode', label: `Anthropic SDK -> Ollama (${params.model})` });
+  emit({ type: 'mode', label: `Ollama Native Chat (${params.model})` });
 
-  const client = new Anthropic({
-    baseURL: params.ollamaUrl,
-    apiKey: 'ollama',
-  });
+  const tools: Array<{
+    type: 'function';
+    function: {
+      name: string;
+      description: string;
+      parameters: Record<string, unknown>;
+    };
+  }> = [];
 
-  const fileList = params.workspaceRoot
-    ? listAllCodeFilePaths(params.workspaceRoot).slice(0, 60).join('\n')
-    : '(No project folder opened yet)';
-  const systemPrompt = [
-    'You are ForgeCode Local, an offline coding assistant operating strictly inside the user project directory.',
-    `Workspace root: ${params.workspaceRoot || 'None opened yet'}`,
-    'Project files:',
-    fileList,
-    params.ragContext ? `\nRelevant code context from LanceDB:\n${params.ragContext}` : '',
-    '\nUse tools to read files, propose edits, or run terminal commands inside the project directory.',
-  ].join('\n');
-
-  const tools: Anthropic.Tool[] = [
-    {
-      name: 'read_file',
-      description: 'Read a file inside the project workspace.',
-      input_schema: {
-        type: 'object',
-        properties: { path: { type: 'string', description: 'Relative path inside workspace' } },
-        required: ['path'],
-      },
-    },
-    {
-      name: 'propose_file_edit',
-      description: 'Propose or write the complete updated content for a file in the workspace.',
-      input_schema: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Relative path inside workspace' },
-          content: { type: 'string', description: 'Full new file content' },
-          summary: { type: 'string', description: 'Short summary of change' },
+  // ONLY provide file tools if a workspace root is actually opened!
+  if (params.workspaceRoot) {
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'read_file',
+        description:
+          'Read a file inside the open project workspace. Only call this when you need to read a specific file for the user request. Never call for greetings or conversational chit-chat.',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative file path inside workspace' },
+          },
+          required: ['path'],
         },
-        required: ['path', 'content', 'summary'],
       },
-    },
-    {
+    });
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'propose_file_edit',
+        description: 'Propose or write complete updated content for a file in the workspace.',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative file path' },
+            content: { type: 'string', description: 'Full new file content' },
+            summary: { type: 'string', description: 'Short summary of changes' },
+          },
+          required: ['path', 'content', 'summary'],
+        },
+      },
+    });
+  }
+
+  tools.push({
+    type: 'function',
+    function: {
       name: 'run_terminal',
-      description: 'Run a shell/terminal command in the workspace root to build, test, or execute code.',
-      input_schema: {
+      description:
+        'Run a shell/terminal command in the workspace directory (e.g. npm test, git status, ollama list).',
+      parameters: {
         type: 'object',
         properties: {
-          command: { type: 'string', description: 'Shell command to execute' },
+          command: { type: 'string', description: 'Shell command to run' },
           reason: { type: 'string', description: 'Why this command is needed' },
         },
         required: ['command'],
       },
     },
+  });
+
+  const fileList = params.workspaceRoot
+    ? listAllCodeFilePaths(params.workspaceRoot).slice(0, 40).join('\n')
+    : '';
+
+  const workspaceLine = params.workspaceRoot
+    ? `Workspace folder: ${params.workspaceRoot}\nProject files in workspace:\n${fileList || '(empty workspace folder)'}`
+    : "No project workspace folder is open. If the user wants to read or edit code, advise them to click 'Open Project Folder' in the sidebar.";
+
+  const activeFileLine = params.activeFilePath ? `Active editor file: ${params.activeFilePath}` : '';
+  const ragLine = params.ragContext ? `Relevant code context:\n${params.ragContext}` : '';
+
+  const systemPrompt = [
+    'You are ForgeCode Local, an offline software development assistant.',
+    workspaceLine,
+    activeFileLine,
+    ragLine,
+    '',
+    'RULES:',
+    "1. GREETINGS & CASUAL CHAT: If the user says 'hello', 'hi', 'how are you', or asks a general question, reply directly with friendly, helpful plain text. DO NOT invoke any tools for greetings or general conversation.",
+    "2. TOOL USAGE: Only invoke a tool when the user's task specifically requires reading, modifying, or executing files in the workspace.",
+    "3. NO GUESSING: Do not assume or guess filenames like 'README.md' unless they appear in the Project files list above or the user explicitly asks for them.",
+    '4. FORMAT: Never output raw JSON tool calls (like \'{"name": ...}\') in your message text. Always invoke tools properly.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const messages: Array<{ role: string; content?: string; tool_calls?: unknown[] }> = [
+    { role: 'system', content: systemPrompt },
   ];
 
-  const messages: Anthropic.MessageParam[] = [
-    { role: 'user', content: params.prompt },
-  ];
-
-  for (let turn = 0; turn < 5; turn += 1) {
-    const stream = client.messages.stream({
-      model: params.model,
-      max_tokens: 4096,
-      temperature: params.temperature,
-      top_p: params.topP,
-      system: systemPrompt,
-      tools,
-      messages,
-    });
-
-    let streamedText = false;
-    stream.on('text', (delta) => {
-      if (delta) {
-        streamedText = true;
-        emit({ type: 'text_delta', delta });
+  if (Array.isArray(params.history)) {
+    for (const h of params.history) {
+      if ((h.role === 'user' || h.role === 'assistant') && h.content?.trim()) {
+        messages.push({ role: h.role, content: h.content.trim() });
       }
+    }
+  }
+
+  messages.push({ role: 'user', content: params.prompt });
+
+  const endpoint = `${params.ollamaUrl.replace(/\/+$/, '')}/api/chat`;
+
+  for (let turn = 0; turn < 4; turn += 1) {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: params.model,
+        stream: true,
+        keep_alive: '15m',
+        tools,
+        messages,
+        options: {
+          num_ctx: params.contextLength,
+          temperature: params.temperature,
+          top_p: params.topP,
+          repeat_penalty: params.repeatPenalty,
+        },
+      }),
+      signal: params.abortSignal,
     });
 
-    const response = await stream.finalMessage();
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Ollama chat error HTTP ${res.status}: ${errText}`);
+    }
 
-    const toolResults: Anthropic.ToolResultBlockParam[] = [];
-    for (const block of response.content) {
-      if (block.type === 'text' && block.text) {
-        if (!streamedText) {
-          emit({ type: 'text_delta', delta: block.text });
-        }
-      } else if (block.type === 'tool_use') {
-        const traceId = crypto.randomUUID();
-        const input = (block.input || {}) as Record<string, string>;
-        if (block.name === 'read_file') {
-          if (!params.workspaceRoot) {
-            toolResults.push({
-              type: 'tool_result',
-              tool_use_id: block.id,
-              content: 'No project folder is currently open. Ask the user to open a folder first.',
-              is_error: true,
-            });
-            continue;
-          }
-          emit({
-            type: 'tool_trace',
-            trace: {
-              id: traceId,
-              toolName: 'Read',
-              inputSummary: input.path || '',
-              status: 'running',
-            },
-          });
-          try {
-            const file = readFileSafe(input.path || '');
-            emit({
-              type: 'tool_trace',
-              trace: {
-                id: traceId,
-                toolName: 'Read',
-                inputSummary: input.path || '',
-                status: 'completed',
-                outputSummary: `${file.size} bytes`,
-              },
-            });
-            toolResults.push({
-              type: 'tool_result',
-              tool_use_id: block.id,
-              content: file.content,
-            });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : 'Read error';
-            emit({
-              type: 'tool_trace',
-              trace: {
-                id: traceId,
-                toolName: 'Read',
-                inputSummary: input.path || '',
-                status: 'error',
-                outputSummary: msg,
-              },
-            });
-            toolResults.push({
-              type: 'tool_result',
-              tool_use_id: block.id,
-              content: msg,
-              is_error: true,
-            });
-          }
-        } else if (block.name === 'propose_file_edit') {
-          if (!params.workspaceRoot) {
-            toolResults.push({
-              type: 'tool_result',
-              tool_use_id: block.id,
-              content: 'No project folder is currently open. Ask the user to open a folder first.',
-              is_error: true,
-            });
-            continue;
-          }
-          const relPath = toRelWorkspacePath(input.path || '', params.workspaceRoot);
-          let original = '';
-          try {
-            original = readFileSafe(relPath).content;
-          } catch {
-            original = '';
-          }
-          const proposed = input.content || '';
-          const status = params.autoApplyEdits ? 'applied' : 'pending';
-          if (params.autoApplyEdits) {
-            writeFileSafe(relPath, proposed);
-          }
-          const proposal: DiffProposal = {
-            id: crypto.randomUUID(),
-            filePath: relPath,
-            originalContent: original,
-            proposedContent: proposed,
-            summary: input.summary || `Update ${relPath}`,
-            status,
-            createdAt: Date.now(),
+    if (!res.body) {
+      throw new Error('No response body from Ollama chat API');
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let lineBuffer = '';
+    let fullContent = '';
+    const nativeToolCalls: Array<{
+      function?: { name?: string; arguments?: unknown };
+      name?: string;
+      arguments?: unknown;
+    }> = [];
+    let isBufferingToolCall = false;
+    let checkedToolCallStart = false;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      lineBuffer += decoder.decode(value, { stream: true });
+      const lines = lineBuffer.split(/\r?\n/);
+      lineBuffer = lines.pop() || '';
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let chunk: {
+          message?: {
+            role?: string;
+            content?: string;
+            tool_calls?: Array<{
+              function?: { name?: string; arguments?: unknown };
+              name?: string;
+              arguments?: unknown;
+            }>;
           };
-          emit({
-            type: 'tool_trace',
-            trace: {
-              id: traceId,
-              toolName: 'Edit',
-              inputSummary: relPath,
-              status: params.autoApplyEdits ? 'completed' : 'queued',
-              outputSummary: params.autoApplyEdits ? 'Applied to disk' : 'Queued in Diff Reviewer',
-            },
-          });
-          emit({ type: 'diff_proposal', proposal });
-          toolResults.push({
-            type: 'tool_result',
-            tool_use_id: block.id,
-            content: params.autoApplyEdits
-              ? `Applied update to ${relPath}.`
-              : `Queued diff proposal for ${relPath} in Diff Reviewer.`,
-          });
-        } else if (block.name === 'run_terminal') {
-          const cmd = input.command || '';
-          const reason = input.reason || 'Execute workspace command';
-          const execCwd = params.workspaceRoot || os.homedir();
-          if (params.autoRunTerminal) {
-            emit({
-              type: 'tool_trace',
-              trace: {
-                id: traceId,
-                toolName: 'Bash',
-                inputSummary: cmd,
-                status: 'running',
-              },
-            });
-            const execRes = await runTerminalCommand(cmd, execCwd);
-            emit({
-              type: 'tool_trace',
-              trace: {
-                id: traceId,
-                toolName: 'Bash',
-                inputSummary: cmd,
-                status: execRes.exitCode === 0 ? 'completed' : 'error',
-                outputSummary: `exit ${execRes.exitCode ?? '?'}`,
-              },
-            });
-            emit({
-              type: 'terminal_proposal',
-              proposal: {
-                id: crypto.randomUUID(),
-                command: cmd,
-                reason,
-                status: 'executed',
-                stdout: execRes.stdout,
-                stderr: execRes.stderr,
-                exitCode: execRes.exitCode,
-                createdAt: Date.now(),
-              },
-            });
-            toolResults.push({
-              type: 'tool_result',
-              tool_use_id: block.id,
-              content: `Exit ${execRes.exitCode}\nSTDOUT:\n${execRes.stdout}\nSTDERR:\n${execRes.stderr}`,
-            });
-          } else {
-            emit({
-              type: 'tool_trace',
-              trace: {
-                id: traceId,
-                toolName: 'Bash',
-                inputSummary: cmd,
-                status: 'queued',
-                outputSummary: 'Queued in PC Terminal',
-              },
-            });
-            emit({
-              type: 'terminal_proposal',
-              proposal: {
-                id: crypto.randomUUID(),
-                command: cmd,
-                reason,
-                status: 'pending',
-                createdAt: Date.now(),
-              },
-            });
-            toolResults.push({
-              type: 'tool_result',
-              tool_use_id: block.id,
-              content: `Command "${cmd}" queued in PC Terminal tab for user execution.`,
-            });
+          done?: boolean;
+        };
+        try {
+          chunk = JSON.parse(trimmed);
+        } catch {
+          continue;
+        }
+
+        if (chunk.message) {
+          if (Array.isArray(chunk.message.tool_calls)) {
+            for (const tc of chunk.message.tool_calls) {
+              nativeToolCalls.push(tc);
+            }
           }
+          if (typeof chunk.message.content === 'string' && chunk.message.content) {
+            const txt = chunk.message.content;
+            fullContent += txt;
+
+            if (!checkedToolCallStart) {
+              const head = fullContent.trimStart();
+              if (head.length > 0) {
+                checkedToolCallStart = true;
+                if (
+                  head.startsWith('{') ||
+                  head.startsWith('<tool_call') ||
+                  head.startsWith('```json') ||
+                  head.startsWith('[')
+                ) {
+                  isBufferingToolCall = true;
+                }
+              }
+            }
+
+            if (!isBufferingToolCall) {
+              emit({ type: 'text_delta', delta: txt });
+            }
+          }
+        }
+
+        if (chunk.done) {
+          break;
         }
       }
     }
 
-    if (toolResults.length === 0 || response.stop_reason === 'end_turn') {
+    let finalToolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+
+    for (const ntc of nativeToolCalls) {
+      const name = ntc.function?.name || ntc.name || '';
+      let args = ntc.function?.arguments || ntc.arguments || {};
+      if (typeof args === 'string') {
+        try {
+          args = JSON.parse(args);
+        } catch {
+          args = {};
+        }
+      }
+      if (name) {
+        finalToolCalls.push({
+          name,
+          args: typeof args === 'object' && args !== null ? (args as Record<string, unknown>) : {},
+        });
+      }
+    }
+
+    if (finalToolCalls.length === 0) {
+      finalToolCalls = extractToolCallsFromText(fullContent);
+    }
+
+    if (isBufferingToolCall && finalToolCalls.length === 0 && fullContent.length > 0) {
+      emit({ type: 'text_delta', delta: fullContent });
+    }
+
+    if (finalToolCalls.length === 0) {
       break;
     }
 
-    messages.push({ role: 'assistant', content: response.content });
-    messages.push({ role: 'user', content: toolResults });
+    const toolResultsForModel: Array<{ role: string; content: string }> = [];
+    for (const call of finalToolCalls) {
+      const out = await executeAgentTool(
+        params.workspaceRoot,
+        call.name,
+        call.args,
+        params.autoApplyEdits,
+        params.autoRunTerminal,
+        emit,
+      );
+      toolResultsForModel.push({ role: 'tool', content: out });
+    }
+
+    messages.push({
+      role: 'assistant',
+      content: fullContent,
+    });
+    for (const tr of toolResultsForModel) {
+      messages.push(tr);
+    }
   }
 }
 
 export async function streamAgentTurn(
   params: {
     prompt: string;
+    history?: Array<{ role: string; content: string }>;
     ollamaUrl: string;
     model: string;
     embeddingModel: string;
@@ -673,220 +974,30 @@ export async function streamAgentTurn(
       ? params.model
       : ollamaStatus.models[0]?.name || 'qwen3-coder';
 
-  const augmentedPrompt = [
-    params.activeFilePath ? `Active file in editor: ${params.activeFilePath}` : '',
-    ragContext ? `Relevant workspace context from local LanceDB:\n${ragContext}` : '',
-    `User request:\n${params.prompt}`,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-
   try {
-    emit({ type: 'mode', label: `Claude Agent SDK -> Ollama (${chosenModel})` });
-
-    const abortController = new AbortController();
-    if (params.abortSignal) {
-      params.abortSignal.addEventListener('abort', () => abortController.abort(), { once: true });
-    }
-
-    const sdkQuery = query({
-      prompt: augmentedPrompt,
-      options: {
-        cwd: workspaceRoot || os.homedir(),
+    await runOllamaNativeChat(
+      {
+        prompt: params.prompt,
+        history: params.history,
+        ollamaUrl: effectiveOllamaUrl,
         model: chosenModel,
-        maxTurns: 6,
-        abortController,
-        includePartialMessages: true,
-        tools: ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash'],
-        allowedTools: ['Read', 'Glob', 'Grep'],
-        env: {
-          ...process.env,
-          ANTHROPIC_BASE_URL: effectiveOllamaUrl,
-          ANTHROPIC_AUTH_TOKEN: 'ollama',
-          ANTHROPIC_API_KEY: '',
-          OLLAMA_CONTEXT_LENGTH: String(ctxLen),
-          OLLAMA_TEMPERATURE: String(sampling.temperature),
-          OLLAMA_TOP_P: String(sampling.topP),
-          OLLAMA_REPEAT_PENALTY: String(sampling.repeatPenalty),
-        },
-        canUseTool: async (toolName, input) => {
-          const traceId = crypto.randomUUID();
-
-          if (toolName === 'Bash') {
-            const cmd = String(input.command || '');
-            const reason = String(input.description || 'Run workspace terminal command');
-            if (params.autoRunTerminal) {
-              emit({
-                type: 'tool_trace',
-                trace: {
-                  id: traceId,
-                  toolName: 'Bash',
-                  inputSummary: cmd,
-                  status: 'completed',
-                  outputSummary: 'Auto-approved',
-                },
-              });
-              return { behavior: 'allow' };
-            }
-            emit({
-              type: 'tool_trace',
-              trace: {
-                id: traceId,
-                toolName: 'Bash',
-                inputSummary: cmd,
-                status: 'queued',
-                outputSummary: 'Queued in PC Terminal',
-              },
-            });
-            emit({
-              type: 'terminal_proposal',
-              proposal: {
-                id: crypto.randomUUID(),
-                command: cmd,
-                reason,
-                status: 'pending',
-                createdAt: Date.now(),
-              },
-            });
-            return {
-              behavior: 'deny',
-              message: `Terminal command "${cmd}" was queued in ForgeCode PC Terminal for user approval.`,
-            };
-          }
-
-          if (!workspaceRoot) {
-            return {
-              behavior: 'deny',
-              message: 'No project folder is currently open. Open a local folder first.',
-            };
-          }
-
-          const rawFilePath = String(input.file_path || input.path || '');
-          if (toolName === 'Edit' || toolName === 'Write') {
-            let relPath = '';
-            try {
-              relPath = toRelWorkspacePath(rawFilePath, workspaceRoot);
-            } catch {
-              return {
-                behavior: 'deny',
-                message: 'Blocked: file path escapes the opened workspace folder.',
-              };
-            }
-
-            let original = '';
-            const fullTarget = resolveConfinedPath(relPath, workspaceRoot);
-            if (fs.existsSync(fullTarget)) {
-              original = fs.readFileSync(fullTarget, 'utf-8');
-            }
-
-            const proposed =
-              toolName === 'Write'
-                ? String(input.content || '')
-                : buildProposedContentFromEdit(
-                    original,
-                    String(input.old_string || ''),
-                    String(input.new_string || ''),
-                    Boolean(input.replace_all),
-                  );
-
-            const proposal: DiffProposal = {
-              id: crypto.randomUUID(),
-              filePath: relPath,
-              originalContent: original,
-              proposedContent: proposed,
-              summary: `${toolName} ${relPath}`,
-              status: params.autoApplyEdits ? 'applied' : 'pending',
-              createdAt: Date.now(),
-            };
-
-            emit({ type: 'diff_proposal', proposal });
-            emit({
-              type: 'tool_trace',
-              trace: {
-                id: traceId,
-                toolName,
-                inputSummary: relPath,
-                status: params.autoApplyEdits ? 'completed' : 'queued',
-                outputSummary: params.autoApplyEdits
-                  ? 'Auto-applied to workspace'
-                  : 'Queued in Diff Reviewer',
-              },
-            });
-
-            if (params.autoApplyEdits) {
-              return { behavior: 'allow' };
-            }
-
-            return {
-              behavior: 'deny',
-              message: `Diff proposal for ${relPath} was queued in ForgeCode Diff Reviewer for user approval.`,
-            };
-          }
-
-          emit({
-            type: 'tool_trace',
-            trace: {
-              id: traceId,
-              toolName,
-              inputSummary: rawFilePath || JSON.stringify(input).slice(0, 60),
-              status: 'completed',
-            },
-          });
-
-          return { behavior: 'allow' };
-        },
+        contextLength: ctxLen,
+        temperature: sampling.temperature,
+        topP: sampling.topP,
+        repeatPenalty: sampling.repeatPenalty,
+        autoApplyEdits: params.autoApplyEdits,
+        autoRunTerminal: params.autoRunTerminal,
+        workspaceRoot,
+        activeFilePath: params.activeFilePath,
+        ragContext,
+        abortSignal: params.abortSignal,
       },
-    });
-
-    let streamedForTurn = false;
-    for await (const msg of sdkQuery) {
-      if (msg.type === 'stream_event') {
-        const ev = msg.event as { type?: string; delta?: { type?: string; text?: string } };
-        if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && ev.delta.text) {
-          streamedForTurn = true;
-          emit({ type: 'text_delta', delta: ev.delta.text });
-        }
-      } else if (msg.type === 'assistant') {
-        if (!streamedForTurn) {
-          const content = msg.message?.content;
-          if (Array.isArray(content)) {
-            for (const block of content) {
-              if (block.type === 'text' && block.text) {
-                emit({ type: 'text_delta', delta: block.text });
-              }
-            }
-          }
-        }
-        streamedForTurn = false;
-      }
-    }
-
+      emit,
+    );
     emit({ type: 'done' });
-  } catch (sdkErr) {
-    try {
-      await runAnthropicSdkDirectFallback(
-        {
-          prompt: params.prompt,
-          ollamaUrl: effectiveOllamaUrl,
-          model: chosenModel,
-          temperature: sampling.temperature,
-          topP: sampling.topP,
-          autoApplyEdits: params.autoApplyEdits,
-          autoRunTerminal: params.autoRunTerminal,
-          workspaceRoot,
-          ragContext,
-        },
-        emit,
-      );
-      emit({ type: 'done' });
-    } catch (fallbackErr) {
-      const msg =
-        fallbackErr instanceof Error
-          ? fallbackErr.message
-          : sdkErr instanceof Error
-            ? sdkErr.message
-            : 'Agent execution failed';
-      emit({ type: 'error', message: msg });
-    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Agent execution failed';
+    emit({ type: 'error', message: msg });
   }
 }
+

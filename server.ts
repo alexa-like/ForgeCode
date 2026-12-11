@@ -375,6 +375,7 @@ async function bootstrap() {
     try {
       const {
         prompt,
+        history,
         ollamaUrl,
         model,
         embeddingModel,
@@ -388,6 +389,7 @@ async function bootstrap() {
         activeFilePath,
       } = req.body as {
         prompt?: string;
+        history?: Array<{ role: string; content: string }>;
         ollamaUrl?: string;
         model?: string;
         embeddingModel?: string;
@@ -410,6 +412,7 @@ async function bootstrap() {
       await streamAgentTurn(
         {
           prompt: prompt.trim(),
+          history: Array.isArray(history) ? history : undefined,
           ollamaUrl: ollamaUrl || 'http://127.0.0.1:11434',
           model: model || 'qwen3-coder',
           embeddingModel: embeddingModel || 'nomic-embed-text',

@@ -783,12 +783,18 @@ export default function App() {
     streamAbortRef.current = abortController;
     setIsStreaming(true);
 
+    const historyPayload = messages
+      .filter((m) => m.content && m.content.trim())
+      .slice(-10)
+      .map((m) => ({ role: m.role, content: m.content }));
+
     try {
       const res = await apiFetch('/api/agent/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prompt,
+          history: historyPayload,
           ollamaUrl,
           model: selectedModel,
           embeddingModel,
