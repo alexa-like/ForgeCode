@@ -29,7 +29,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
-                if let Ok(mut guard) = window.state::<BackendState>().0.lock() {
+                if let Ok(mut guard) = window.app_handle().state::<BackendState>().0.lock() {
                     if let Some(mut child) = guard.take() {
                         let _ = child.kill();
                     }

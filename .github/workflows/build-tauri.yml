@@ -31,10 +31,10 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "22"
           cache: "npm"
@@ -55,7 +55,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
+            libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
             build-essential \
@@ -80,4 +80,4 @@ jobs:
           releaseBody: "Cross-platform offline desktop binaries (Windows .exe/.msi, macOS .dmg/.app, Linux .AppImage/.deb) built with Tauri v2."
           releaseDraft: ${{ !startsWith(github.ref, 'refs/tags/v') }}
           prerelease: false
-          args: ${{ matrix.args }}
+          args: --verbose ${{ matrix.args }}
