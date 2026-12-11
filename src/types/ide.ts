@@ -1,0 +1,113 @@
+export interface FileNode {
+  name: string;
+  path: string;
+  type: 'file' | 'directory';
+  size?: number;
+  lines?: number;
+  children?: FileNode[];
+}
+
+export interface WorkspaceInfo {
+  rootPath: string;
+  name: string;
+  isSampleWorkspace: boolean;
+  fileCount: number;
+  hasHtmlPreview: boolean;
+  previewEntry: string | null;
+}
+
+export interface OpenTab {
+  path: string;
+  name: string;
+  content: string;
+  savedContent: string;
+  language: string;
+}
+
+export interface DiffProposal {
+  id: string;
+  filePath: string;
+  originalContent: string;
+  proposedContent: string;
+  summary: string;
+  status: 'pending' | 'applied' | 'rejected';
+  createdAt: number;
+}
+
+export interface VectorChunkHit {
+  id: string;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  content: string;
+  score: number;
+}
+
+export interface VectorIndexStats {
+  indexed: boolean;
+  fileCount: number;
+  chunkCount: number;
+  embeddingModel: string;
+  embeddingMode: 'ollama' | 'local-lexical';
+  lastIndexedAt: number | null;
+  dbPath: string;
+}
+
+export interface OllamaModelInfo {
+  name: string;
+  size: number;
+  modifiedAt: string;
+  parameterSize?: string;
+}
+
+export interface OllamaStatus {
+  connected: boolean;
+  baseUrl: string;
+  models: OllamaModelInfo[];
+  embeddingModels: string[];
+  recommendedContextLength: number;
+  error?: string;
+}
+
+export interface AgentToolTrace {
+  id: string;
+  toolName: string;
+  inputSummary: string;
+  status: 'running' | 'completed' | 'queued' | 'error';
+  outputSummary?: string;
+}
+
+export interface AgentMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp: number;
+  modeLabel?: string;
+  toolTraces?: AgentToolTrace[];
+  ragHits?: VectorChunkHit[];
+  proposedDiffIds?: string[];
+}
+
+export interface ThemeTokens {
+  canvas: string;
+  surface: string;
+  elevated: string;
+  border: string;
+  text: string;
+  muted: string;
+  accent: string;
+  accentFg: string;
+  synKeyword: string;
+  synString: string;
+  synFunction: string;
+  synComment: string;
+  synType: string;
+}
+
+export interface ThemePreset {
+  id: string;
+  name: string;
+  isDark: boolean;
+  editorFontSize: number;
+  tokens: ThemeTokens;
+}

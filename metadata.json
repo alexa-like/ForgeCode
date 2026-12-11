@@ -1,0 +1,6 @@
+{
+  "name": "ForgeCode Local",
+  "description": "Offline-first desktop AI coding studio powered by the Claude Agent SDK, local Ollama models, embedded LanceDB vector search, and live preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

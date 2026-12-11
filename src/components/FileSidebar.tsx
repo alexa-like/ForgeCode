@@ -1,0 +1,355 @@
+import { useState } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Database,
+  FileCode2,
+  FilePlus2,
+  Folder,
+  FolderOpen,
+  Search,
+  Trash2,
+} from 'lucide-react';
+import type { FileNode, VectorChunkHit, VectorIndexStats } from '../types/ide';
+
+interface FileSidebarProps {
+  workspaceName: string;
+  workspaceRoot: string;
+  isSampleWorkspace: boolean;
+  tree: FileNode[];
+  activeFilePath: string | null;
+  vectorStats: VectorIndexStats;
+  isIndexing: boolean;
+  onSelectFile: (path: string) => void;
+  onCreateFile: (path: string) => void;
+  onDeleteFile: (path: string) => void;
+  onOpenWorkspacePath: (rootPath: string) => void;
+  onResetSampleWorkspace: () => void;
+  onIndexWorkspace: () => void;
+  onSearchVectors: (query: string) => Promise<VectorChunkHit[]>;
+  onOpenFileAtLine: (path: string, line: number) => void;
+}
+
+export function FileSidebar({
+  workspaceName,
+  workspaceRoot,
+  isSampleWorkspace,
+  tree,
+  activeFilePath,
+  vectorStats,
+  isIndexing,
+  onSelectFile,
+  onCreateFile,
+  onDeleteFile,
+  onOpenWorkspacePath,
+  onResetSampleWorkspace,
+  onIndexWorkspace,
+  onSearchVectors,
+  onOpenFileAtLine,
+}: FileSidebarProps) {
+  const [sidebarTab, setSidebarTab] = useState<'files' | 'vector'>('files');
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const [showFolderInput, setShowFolderInput] = useState(false);
+  const [folderDraft, setFolderDraft] = useState(workspaceRoot);
+  const [showNewFileInput, setShowNewFileInput] = useState(false);
+  const [newFileDraft, setNewFileDraft] = useState('');
+  const [vectorQuery, setVectorQuery] = useState('');
+  const [vectorHits, setVectorHits] = useState<VectorChunkHit[]>([]);
+  const [searchingVec, setSearchingVec] = useState(false);
+
+  const toggleDir = (dirPath: string) => {
+    setExpandedDirs((prev) => ({
+      ...prev,
+      [dirPath]: !(prev[dirPath] ?? true),
+    }));
+  };
+
+  const handleOpenFolderSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!folderDraft.trim()) return;
+    onOpenWorkspacePath(folderDraft.trim());
+    setShowFolderInput(false);
+  };
+
+  const handleCreateFileSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newFileDraft.trim()) return;
+    onCreateFile(newFileDraft.trim());
+    setNewFileDraft('');
+    setShowNewFileInput(false);
+  };
+
+  const handleVectorSearchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vectorQuery.trim()) return;
+    setSearchingVec(true);
+    try {
+      const hits = await onSearchVectors(vectorQuery.trim());
+      setVectorHits(hits);
+    } finally {
+      setSearchingVec(false);
+    }
+  };
+
+  const renderNodes = (nodes: FileNode[], depth = 0) => {
+    return nodes.map((node) => {
+      if (node.type === 'directory') {
+        const isOpen = expandedDirs[node.path] ?? true;
+        return (
+          <div key={node.path}>
+            <button
+              type="button"
+              onClick={() => toggleDir(node.path)}
+              style={{ paddingLeft: `${10 + depth * 12}px` }}
+              className="w-full flex items-center gap-1.5 py-1.5 pr-2 text-left text-xs font-medium text-[var(--fc-muted)] hover:text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] rounded transition-colors"
+            >
+              {isOpen ? (
+                <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <Folder className="w-3.5 h-3.5 shrink-0 text-[var(--fc-accent)]" />
+              <span className="truncate">{node.name}</span>
+            </button>
+            {isOpen && node.children && <div>{renderNodes(node.children, depth + 1)}</div>}
+          </div>
+        );
+      }
+
+      const isActive = activeFilePath === node.path;
+      return (
+        <div
+          key={node.path}
+          className={`group flex items-center justify-between rounded transition-colors ${
+            isActive
+              ? 'bg-[var(--fc-elevated)] text-[var(--fc-text)]'
+              : 'text-[var(--fc-muted)] hover:text-[var(--fc-text)] hover:bg-[var(--fc-elevated)]/60'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={() => onSelectFile(node.path)}
+            style={{ paddingLeft: `${22 + depth * 12}px` }}
+            className="flex-1 min-w-0 flex items-center gap-1.5 py-1.5 pr-1 text-left text-xs"
+          >
+            <FileCode2
+              className={`w-3.5 h-3.5 shrink-0 ${
+                isActive ? 'text-[var(--fc-accent)]' : 'text-[var(--fc-muted)]'
+              }`}
+            />
+            <span className="truncate font-mono">{node.name}</span>
+          </button>
+          <div className="flex items-center gap-1 pr-2 shrink-0">
+            {typeof node.lines === 'number' && (
+              <span className="text-[11px] font-mono tabular-nums text-[var(--fc-muted)] group-hover:hidden">
+                {node.lines}L
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => onDeleteFile(node.path)}
+              title={`Delete ${node.name}`}
+              aria-label={`Delete ${node.name}`}
+              className="hidden group-hover:inline-flex p-0.5 text-[var(--fc-muted)] hover:text-red-400 transition-colors"
+            >
+              <Trash2 className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+      );
+    });
+  };
+
+  return (
+    <aside className="w-64 shrink-0 border-r border-[var(--fc-border)] bg-[var(--fc-surface)] flex flex-col min-h-0">
+      <div className="p-3 border-b border-[var(--fc-border)] space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <p className="text-[11px] text-[var(--fc-muted)]">Project Folder</p>
+            <p className="text-xs font-semibold text-[var(--fc-text)] truncate" title={workspaceRoot}>
+              {workspaceName}
+            </p>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setFolderDraft(workspaceRoot);
+                setShowFolderInput((v) => !v);
+              }}
+              title="Open local directory path"
+              className="p-1.5 rounded border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] transition-colors"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowNewFileInput((v) => !v)}
+              title="New file"
+              className="p-1.5 rounded border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] transition-colors"
+            >
+              <FilePlus2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {showFolderInput && (
+          <form onSubmit={handleOpenFolderSubmit} className="space-y-1.5">
+            <input
+              type="text"
+              value={folderDraft}
+              onChange={(e) => setFolderDraft(e.target.value)}
+              placeholder="C:\\Projects\\my-app"
+              className="w-full px-2.5 py-1.5 text-xs font-mono rounded bg-[var(--fc-canvas)] border border-[var(--fc-border)] text-[var(--fc-text)] focus:outline-none focus:border-[var(--fc-accent)]"
+            />
+            <div className="flex items-center gap-1.5">
+              <button
+                type="submit"
+                className="flex-1 py-1 px-2 text-xs font-medium rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] whitespace-nowrap"
+              >
+                Open Path
+              </button>
+              {!isSampleWorkspace && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onResetSampleWorkspace();
+                    setShowFolderInput(false);
+                  }}
+                  className="py-1 px-2 text-xs rounded border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] whitespace-nowrap"
+                >
+                  Sample
+                </button>
+              )}
+            </div>
+          </form>
+        )}
+
+        {showNewFileInput && (
+          <form onSubmit={handleCreateFileSubmit} className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={newFileDraft}
+              onChange={(e) => setNewFileDraft(e.target.value)}
+              placeholder="src/helper.ts"
+              className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono rounded bg-[var(--fc-canvas)] border border-[var(--fc-border)] text-[var(--fc-text)] focus:outline-none focus:border-[var(--fc-accent)]"
+            />
+            <button
+              type="submit"
+              className="py-1.5 px-2.5 text-xs font-medium rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] whitespace-nowrap shrink-0"
+            >
+              Add
+            </button>
+          </form>
+        )}
+
+        <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[var(--fc-canvas)] border border-[var(--fc-border)]">
+          <button
+            type="button"
+            onClick={() => setSidebarTab('files')}
+            className={`py-1 px-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              sidebarTab === 'files'
+                ? 'bg-[var(--fc-elevated)] text-[var(--fc-text)]'
+                : 'text-[var(--fc-muted)] hover:text-[var(--fc-text)]'
+            }`}
+          >
+            Files
+          </button>
+          <button
+            type="button"
+            onClick={() => setSidebarTab('vector')}
+            className={`py-1 px-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              sidebarTab === 'vector'
+                ? 'bg-[var(--fc-elevated)] text-[var(--fc-text)]'
+                : 'text-[var(--fc-muted)] hover:text-[var(--fc-text)]'
+            }`}
+          >
+            Vector RAG
+          </button>
+        </div>
+      </div>
+
+      {sidebarTab === 'files' ? (
+        <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
+          {tree.length === 0 ? (
+            <div className="p-4 text-center text-xs text-[var(--fc-muted)]">
+              No files found in this folder.
+            </div>
+          ) : (
+            renderNodes(tree)
+          )}
+        </div>
+      ) : (
+        <div className="flex-1 overflow-y-auto p-3 space-y-3">
+          <div className="p-2.5 rounded-lg bg-[var(--fc-canvas)] border border-[var(--fc-border)] space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-[var(--fc-text)] flex items-center gap-1.5">
+                <Database className="w-3.5 h-3.5 text-[var(--fc-accent)]" />
+                LanceDB Store
+              </span>
+              <span className="font-mono tabular-nums text-[var(--fc-muted)]">
+                {vectorStats.chunkCount} chunks
+              </span>
+            </div>
+            <p className="text-[11px] text-[var(--fc-muted)]">
+              {vectorStats.indexed
+                ? `${vectorStats.fileCount} files · ${
+                    vectorStats.embeddingMode === 'ollama' ? vectorStats.embeddingModel : 'local lexical vectors'
+                  }`
+                : 'Not indexed yet for this workspace.'}
+            </p>
+            <button
+              type="button"
+              onClick={onIndexWorkspace}
+              disabled={isIndexing}
+              className="w-full py-1.5 px-3 text-xs font-medium rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] disabled:opacity-50 transition-opacity whitespace-nowrap"
+            >
+              {isIndexing ? 'Indexing Workspace...' : 'Index Workspace'}
+            </button>
+          </div>
+
+          <form onSubmit={handleVectorSearchSubmit} className="space-y-1.5">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[var(--fc-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={vectorQuery}
+                onChange={(e) => setVectorQuery(e.target.value)}
+                placeholder="Semantic code search..."
+                className="w-full pl-8 pr-2.5 py-1.5 text-xs rounded bg-[var(--fc-canvas)] border border-[var(--fc-border)] text-[var(--fc-text)] focus:outline-none focus:border-[var(--fc-accent)]"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={searchingVec}
+              className="w-full py-1.5 px-3 text-xs font-medium rounded border border-[var(--fc-border)] text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] transition-colors whitespace-nowrap"
+            >
+              {searchingVec ? 'Searching...' : 'Search Codebase'}
+            </button>
+          </form>
+
+          <div className="space-y-2">
+            {vectorHits.map((hit) => (
+              <button
+                key={hit.id}
+                type="button"
+                onClick={() => onOpenFileAtLine(hit.filePath, hit.startLine)}
+                className="w-full text-left p-2 rounded border border-[var(--fc-border)] bg-[var(--fc-canvas)] hover:border-[var(--fc-accent)] transition-colors space-y-1"
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                  <span className="text-[var(--fc-text)] truncate">{hit.filePath}</span>
+                  <span className="text-[var(--fc-accent)] tabular-nums shrink-0">
+                    L{hit.startLine}-{hit.endLine}
+                  </span>
+                </div>
+                <pre className="text-[11px] font-mono text-[var(--fc-muted)] line-clamp-3 whitespace-pre-wrap break-all">
+                  {hit.content}
+                </pre>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </aside>
+  );
+}

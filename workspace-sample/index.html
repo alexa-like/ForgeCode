@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MetricPulse — Local Telemetry Sandbox</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div>
+          <p class="kicker">Local Sample Workspace</p>
+          <h1>MetricPulse Budget Planner</h1>
+        </div>
+        <button id="recalc-btn" type="button">Recalculate Runway</button>
+      </header>
+
+      <section class="grid" aria-label="Key metrics">
+        <article class="card">
+          <span class="label">Monthly Burn</span>
+          <strong id="burn-value">$4,850</strong>
+        </article>
+        <article class="card">
+          <span class="label">Reserve Balance</span>
+          <strong id="reserve-value">$58,200</strong>
+        </article>
+        <article class="card">
+          <span class="label">Estimated Runway</span>
+          <strong id="runway-value">12.0 mo</strong>
+        </article>
+      </section>
+
+      <section class="panel">
+        <h2>Allocation Breakdown</h2>
+        <div id="allocation-list" class="allocation-list"></div>
+      </section>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

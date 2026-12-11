@@ -1,0 +1,194 @@
+import fs from 'fs';
+import path from 'path';
+import type { FileNode, WorkspaceInfo } from '../src/types/ide.js';
+
+const DEFAULT_SAMPLE_ROOT = path.resolve(process.cwd(), 'workspace-sample');
+let currentWorkspaceRoot = fs.existsSync(DEFAULT_SAMPLE_ROOT)
+  ? DEFAULT_SAMPLE_ROOT
+  : process.cwd();
+
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  '.forgecode',
+  'target',
+  '.next',
+  '.turbo',
+  'build',
+]);
+
+const TEXT_EXTENSIONS = new Set([
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
+  '.json', '.html', '.css', '.scss', '.md', '.txt',
+  '.rs', '.toml', '.yml', '.yaml', '.py', '.sql', '.sh', '.env.example',
+]);
+
+export function getWorkspaceRoot(): string {
+  return currentWorkspaceRoot;
+}
+
+export function getSampleWorkspaceRoot(): string {
+  return DEFAULT_SAMPLE_ROOT;
+}
+
+export function setWorkspaceRoot(requestedPath: string): WorkspaceInfo {
+  const trimmed = requestedPath.trim();
+  if (!trimmed) {
+    throw new Error('Workspace path cannot be empty.');
+  }
+  const resolved = path.resolve(trimmed);
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`Directory does not exist: ${resolved}`);
+  }
+  const stat = fs.statSync(resolved);
+  if (!stat.isDirectory()) {
+    throw new Error(`Path is not a directory: ${resolved}`);
+  }
+  currentWorkspaceRoot = resolved;
+  return getWorkspaceInfo();
+}
+
+export function resolveConfinedPath(relativePath: string, root: string = currentWorkspaceRoot): string {
+  const cleanRel = relativePath.replace(/^[/\\]+/, '');
+  const resolvedRoot = path.resolve(root);
+  const resolvedTarget = path.resolve(resolvedRoot, cleanRel);
+  if (
+    resolvedTarget !== resolvedRoot &&
+    !resolvedTarget.startsWith(resolvedRoot + path.sep)
+  ) {
+    throw new Error('Access denied: path escapes workspace root.');
+  }
+  return resolvedTarget;
+}
+
+export function isTextCodeFile(filePath: string): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  const base = path.basename(filePath);
+  return TEXT_EXTENSIONS.has(ext) || base === 'Dockerfile' || base === '.gitignore';
+}
+
+function walkDirectory(dirPath: string, rootPath: string, stats: { fileCount: number }): FileNode[] {
+  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  const nodes: FileNode[] = [];
+
+  for (const entry of entries) {
+    if (IGNORED_DIRS.has(entry.name)) {
+      continue;
+    }
+    const fullPath = path.join(dirPath, entry.name);
+    const relPath = path.relative(rootPath, fullPath).split(path.sep).join('/');
+
+    if (entry.isDirectory()) {
+      const children = walkDirectory(fullPath, rootPath, stats);
+      nodes.push({
+        name: entry.name,
+        path: relPath,
+        type: 'directory',
+        children,
+      });
+    } else if (entry.isFile()) {
+      stats.fileCount += 1;
+      const fileStat = fs.statSync(fullPath);
+      let lines: number | undefined;
+      if (isTextCodeFile(entry.name) && fileStat.size < 512 * 1024) {
+        const content = fs.readFileSync(fullPath, 'utf-8');
+        lines = content.split(/\r?\n/).length;
+      }
+      nodes.push({
+        name: entry.name,
+        path: relPath,
+        type: 'file',
+        size: fileStat.size,
+        lines,
+      });
+    }
+  }
+
+  nodes.sort((a, b) => {
+    if (a.type !== b.type) {
+      return a.type === 'directory' ? -1 : 1;
+    }
+    return a.name.localeCompare(b.name);
+  });
+
+  return nodes;
+}
+
+export function getFileTree(): { tree: FileNode[]; fileCount: number } {
+  const stats = { fileCount: 0 };
+  const tree = walkDirectory(currentWorkspaceRoot, currentWorkspaceRoot, stats);
+  return { tree, fileCount: stats.fileCount };
+}
+
+export function getWorkspaceInfo(): WorkspaceInfo {
+  const { fileCount } = getFileTree();
+  const candidates = ['index.html', 'public/index.html', 'dist/index.html'];
+  let previewEntry: string | null = null;
+  for (const candidate of candidates) {
+    const full = resolveConfinedPath(candidate);
+    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+      previewEntry = candidate;
+      break;
+    }
+  }
+
+  return {
+    rootPath: currentWorkspaceRoot,
+    name: path.basename(currentWorkspaceRoot) || currentWorkspaceRoot,
+    isSampleWorkspace: currentWorkspaceRoot === DEFAULT_SAMPLE_ROOT,
+    fileCount,
+    hasHtmlPreview: previewEntry !== null,
+    previewEntry,
+  };
+}
+
+export function readFileSafe(relativePath: string): { path: string; content: string; size: number } {
+  const target = resolveConfinedPath(relativePath);
+  if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+    throw new Error(`File not found: ${relativePath}`);
+  }
+  const content = fs.readFileSync(target, 'utf-8');
+  const size = fs.statSync(target).size;
+  return { path: relativePath, content, size };
+}
+
+export function writeFileSafe(relativePath: string, content: string): { path: string; size: number } {
+  const target = resolveConfinedPath(relativePath);
+  const parentDir = path.dirname(target);
+  fs.mkdirSync(parentDir, { recursive: true });
+  fs.writeFileSync(target, content, 'utf-8');
+  const size = fs.statSync(target).size;
+  return { path: relativePath, size };
+}
+
+export function deleteFileSafe(relativePath: string): void {
+  const target = resolveConfinedPath(relativePath);
+  if (target === currentWorkspaceRoot) {
+    throw new Error('Cannot delete workspace root.');
+  }
+  if (!fs.existsSync(target)) {
+    throw new Error(`File not found: ${relativePath}`);
+  }
+  fs.rmSync(target, { recursive: true, force: true });
+}
+
+export function listAllCodeFilePaths(dirPath: string = currentWorkspaceRoot): string[] {
+  const results: string[] = [];
+  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  for (const entry of entries) {
+    if (IGNORED_DIRS.has(entry.name)) {
+      continue;
+    }
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...listAllCodeFilePaths(full));
+    } else if (entry.isFile() && isTextCodeFile(entry.name)) {
+      const stat = fs.statSync(full);
+      if (stat.size <= 256 * 1024) {
+        results.push(path.relative(currentWorkspaceRoot, full).split(path.sep).join('/'));
+      }
+    }
+  }
+  return results;
+}
