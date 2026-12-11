@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { spawn } from 'child_process';
 import Anthropic from '@anthropic-ai/sdk';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type {
@@ -8,6 +9,7 @@ import type {
   DiffProposal,
   OllamaModelInfo,
   OllamaStatus,
+  TerminalCommandProposal,
   VectorChunkHit,
 } from '../src/types/ide.js';
 import {
@@ -26,6 +28,7 @@ export type AgentSseEvent =
   | { type: 'tool_trace'; trace: AgentToolTrace }
   | { type: 'text_delta'; delta: string }
   | { type: 'diff_proposal'; proposal: DiffProposal }
+  | { type: 'terminal_proposal'; proposal: TerminalCommandProposal }
   | { type: 'done' }
   | { type: 'error'; message: string };
 
@@ -58,6 +61,91 @@ export function validateLocalOllamaUrl(rawUrl: string): string {
   return `${parsed.protocol}//${parsed.host}`;
 }
 
+export async function runTerminalCommand(
+  command: string,
+  cwd: string = getWorkspaceRoot(),
+  timeoutMs = 30000,
+): Promise<{ stdout: string; stderr: string; exitCode: number | null; durationMs: number }> {
+  const started = Date.now();
+  return new Promise((resolve) => {
+    const isWin = process.platform === 'win32';
+    const child = isWin
+      ? spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+          cwd,
+          windowsHide: true,
+        })
+      : spawn('sh', ['-c', command], { cwd });
+
+    let stdout = '';
+    let stderr = '';
+    const maxBytes = 64 * 1024;
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        child.kill();
+        resolve({
+          stdout,
+          stderr: `${stderr}\nCommand timed out after ${Math.round(timeoutMs / 1000)}s.`.trim(),
+          exitCode: 124,
+          durationMs: Date.now() - started,
+        });
+      }
+    }, timeoutMs);
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < maxBytes) {
+        stdout += chunk.toString('utf-8');
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < maxBytes) {
+        stderr += chunk.toString('utf-8');
+      }
+    });
+
+    child.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({
+          stdout,
+          stderr: err.message,
+          exitCode: 1,
+          durationMs: Date.now() - started,
+        });
+      }
+    });
+
+    child.on('close', (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({
+          stdout: stdout.slice(0, maxBytes),
+          stderr: stderr.slice(0, maxBytes),
+          exitCode: code,
+          durationMs: Date.now() - started,
+        });
+      }
+    });
+  });
+}
+
+async function probeOllamaEndpoint(url: string): Promise<Response | null> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    const res = await fetch(`${url}/api/tags`, { signal: controller.signal });
+    clearTimeout(timer);
+    return res;
+  } catch {
+    return null;
+  }
+}
+
 export async function checkOllamaStatus(rawUrl: string): Promise<OllamaStatus> {
   let cleanUrl = 'http://127.0.0.1:11434';
   try {
@@ -73,52 +161,19 @@ export async function checkOllamaStatus(rawUrl: string): Promise<OllamaStatus> {
     };
   }
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2500);
-    const res = await fetch(`${cleanUrl}/api/tags`, { signal: controller.signal });
-    clearTimeout(timer);
+  let effectiveUrl = cleanUrl;
+  let res = await probeOllamaEndpoint(cleanUrl);
+  if (!res && cleanUrl.includes('127.0.0.1')) {
+    const alt = cleanUrl.replace('127.0.0.1', 'localhost');
+    res = await probeOllamaEndpoint(alt);
+    if (res) effectiveUrl = alt;
+  } else if (!res && cleanUrl.includes('localhost')) {
+    const alt = cleanUrl.replace('localhost', '127.0.0.1');
+    res = await probeOllamaEndpoint(alt);
+    if (res) effectiveUrl = alt;
+  }
 
-    if (!res.ok) {
-      return {
-        connected: false,
-        baseUrl: cleanUrl,
-        models: [],
-        embeddingModels: [],
-        recommendedContextLength: 64000,
-        error: `Ollama responded with HTTP ${res.status}`,
-      };
-    }
-
-    const payload = (await res.json()) as {
-      models?: Array<{
-        name: string;
-        size?: number;
-        modified_at?: string;
-        details?: { parameter_size?: string };
-      }>;
-    };
-
-    const allModels: OllamaModelInfo[] = (payload.models || []).map((m) => ({
-      name: m.name,
-      size: m.size || 0,
-      modifiedAt: m.modified_at || '',
-      parameterSize: m.details?.parameter_size,
-    }));
-
-    const embeddingKeywords = ['embed', 'minilm', 'bge', 'arctic'];
-    const embeddingModels = allModels
-      .filter((m) => embeddingKeywords.some((kw) => m.name.toLowerCase().includes(kw)))
-      .map((m) => m.name);
-
-    return {
-      connected: true,
-      baseUrl: cleanUrl,
-      models: allModels,
-      embeddingModels: embeddingModels.length > 0 ? embeddingModels : ['nomic-embed-text'],
-      recommendedContextLength: 64000,
-    };
-  } catch {
+  if (!res) {
     return {
       connected: false,
       baseUrl: cleanUrl,
@@ -128,6 +183,46 @@ export async function checkOllamaStatus(rawUrl: string): Promise<OllamaStatus> {
       error: 'Local Ollama daemon not reachable on this host.',
     };
   }
+
+  if (!res.ok) {
+    return {
+      connected: false,
+      baseUrl: effectiveUrl,
+      models: [],
+      embeddingModels: [],
+      recommendedContextLength: 64000,
+      error: `Ollama responded with HTTP ${res.status}`,
+    };
+  }
+
+  const payload = (await res.json()) as {
+    models?: Array<{
+      name: string;
+      size?: number;
+      modified_at?: string;
+      details?: { parameter_size?: string };
+    }>;
+  };
+
+  const allModels: OllamaModelInfo[] = (payload.models || []).map((m) => ({
+    name: m.name,
+    size: m.size || 0,
+    modifiedAt: m.modified_at || '',
+    parameterSize: m.details?.parameter_size,
+  }));
+
+  const embeddingKeywords = ['embed', 'minilm', 'bge', 'arctic'];
+  const embeddingModels = allModels
+    .filter((m) => embeddingKeywords.some((kw) => m.name.toLowerCase().includes(kw)))
+    .map((m) => m.name);
+
+  return {
+    connected: true,
+    baseUrl: effectiveUrl,
+    models: allModels,
+    embeddingModels: embeddingModels.length > 0 ? embeddingModels : ['nomic-embed-text'],
+    recommendedContextLength: 64000,
+  };
 }
 
 function buildProposedContentFromEdit(
@@ -169,6 +264,7 @@ async function runAnthropicSdkDirectFallback(
     ollamaUrl: string;
     model: string;
     autoApplyEdits: boolean;
+    autoRunTerminal: boolean;
     workspaceRoot: string;
     ragContext: string;
   },
@@ -188,7 +284,7 @@ async function runAnthropicSdkDirectFallback(
     'Project files:',
     fileList,
     params.ragContext ? `\nRelevant code context from LanceDB:\n${params.ragContext}` : '',
-    '\nUse tools to inspect files or propose edits cleanly.',
+    '\nUse tools to read files, propose edits, or run terminal commands inside the project directory.',
   ].join('\n');
 
   const tools: Anthropic.Tool[] = [
@@ -212,6 +308,18 @@ async function runAnthropicSdkDirectFallback(
           summary: { type: 'string', description: 'Short summary of change' },
         },
         required: ['path', 'content', 'summary'],
+      },
+    },
+    {
+      name: 'run_terminal',
+      description: 'Run a shell/terminal command in the workspace root to build, test, or execute code.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: 'Shell command to execute' },
+          reason: { type: 'string', description: 'Why this command is needed' },
+        },
+        required: ['command'],
       },
     },
   ];
@@ -322,6 +430,75 @@ async function runAnthropicSdkDirectFallback(
               ? `Applied update to ${relPath}.`
               : `Queued diff proposal for ${relPath} in Diff Reviewer.`,
           });
+        } else if (block.name === 'run_terminal') {
+          const cmd = input.command || '';
+          const reason = input.reason || 'Execute workspace command';
+          if (params.autoRunTerminal) {
+            emit({
+              type: 'tool_trace',
+              trace: {
+                id: traceId,
+                toolName: 'Bash',
+                inputSummary: cmd,
+                status: 'running',
+              },
+            });
+            const execRes = await runTerminalCommand(cmd, params.workspaceRoot);
+            emit({
+              type: 'tool_trace',
+              trace: {
+                id: traceId,
+                toolName: 'Bash',
+                inputSummary: cmd,
+                status: execRes.exitCode === 0 ? 'completed' : 'error',
+                outputSummary: `exit ${execRes.exitCode ?? '?'}`,
+              },
+            });
+            emit({
+              type: 'terminal_proposal',
+              proposal: {
+                id: crypto.randomUUID(),
+                command: cmd,
+                reason,
+                status: 'executed',
+                stdout: execRes.stdout,
+                stderr: execRes.stderr,
+                exitCode: execRes.exitCode,
+                createdAt: Date.now(),
+              },
+            });
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: block.id,
+              content: `Exit ${execRes.exitCode}\nSTDOUT:\n${execRes.stdout}\nSTDERR:\n${execRes.stderr}`,
+            });
+          } else {
+            emit({
+              type: 'tool_trace',
+              trace: {
+                id: traceId,
+                toolName: 'Bash',
+                inputSummary: cmd,
+                status: 'queued',
+                outputSummary: 'Queued in PC Terminal',
+              },
+            });
+            emit({
+              type: 'terminal_proposal',
+              proposal: {
+                id: crypto.randomUUID(),
+                command: cmd,
+                reason,
+                status: 'pending',
+                createdAt: Date.now(),
+              },
+            });
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: block.id,
+              content: `Command "${cmd}" queued in PC Terminal tab for user execution.`,
+            });
+          }
         }
       }
     }
@@ -469,6 +646,7 @@ export async function streamAgentTurn(
     embeddingModel: string;
     useVectorRag: boolean;
     autoApplyEdits: boolean;
+    autoRunTerminal: boolean;
     activeFilePath?: string;
     abortSignal?: AbortSignal;
   },
@@ -509,6 +687,7 @@ export async function streamAgentTurn(
     return;
   }
 
+  const effectiveOllamaUrl = ollamaStatus.baseUrl;
   const chosenModel =
     params.model && ollamaStatus.models.some((m) => m.name === params.model)
       ? params.model
@@ -538,19 +717,61 @@ export async function streamAgentTurn(
         maxTurns: 6,
         abortController,
         includePartialMessages: true,
-        tools: ['Read', 'Edit', 'Write', 'Glob', 'Grep'],
+        tools: ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash'],
         allowedTools: ['Read', 'Glob', 'Grep'],
         env: {
           ...process.env,
-          ANTHROPIC_BASE_URL: cleanUrl,
+          ANTHROPIC_BASE_URL: effectiveOllamaUrl,
           ANTHROPIC_AUTH_TOKEN: 'ollama',
           ANTHROPIC_API_KEY: '',
           OLLAMA_CONTEXT_LENGTH: '64000',
         },
         canUseTool: async (toolName, input) => {
-          const rawFilePath = String(input.file_path || input.path || '');
           const traceId = crypto.randomUUID();
 
+          if (toolName === 'Bash') {
+            const cmd = String(input.command || '');
+            const reason = String(input.description || 'Run workspace terminal command');
+            if (params.autoRunTerminal) {
+              emit({
+                type: 'tool_trace',
+                trace: {
+                  id: traceId,
+                  toolName: 'Bash',
+                  inputSummary: cmd,
+                  status: 'completed',
+                  outputSummary: 'Auto-approved',
+                },
+              });
+              return { behavior: 'allow' };
+            }
+            emit({
+              type: 'tool_trace',
+              trace: {
+                id: traceId,
+                toolName: 'Bash',
+                inputSummary: cmd,
+                status: 'queued',
+                outputSummary: 'Queued in PC Terminal',
+              },
+            });
+            emit({
+              type: 'terminal_proposal',
+              proposal: {
+                id: crypto.randomUUID(),
+                command: cmd,
+                reason,
+                status: 'pending',
+                createdAt: Date.now(),
+              },
+            });
+            return {
+              behavior: 'deny',
+              message: `Terminal command "${cmd}" was queued in ForgeCode PC Terminal for user approval.`,
+            };
+          }
+
+          const rawFilePath = String(input.file_path || input.path || '');
           if (toolName === 'Edit' || toolName === 'Write') {
             let relPath = '';
             try {
@@ -647,14 +868,14 @@ export async function streamAgentTurn(
 
     emit({ type: 'done' });
   } catch (sdkErr) {
-    // Fallback to direct @anthropic-ai/sdk Messages API against local Ollama if CLI subprocess isn't available
     try {
       await runAnthropicSdkDirectFallback(
         {
           prompt: params.prompt,
-          ollamaUrl: cleanUrl,
+          ollamaUrl: effectiveOllamaUrl,
           model: chosenModel,
           autoApplyEdits: params.autoApplyEdits,
+          autoRunTerminal: params.autoRunTerminal,
           workspaceRoot,
           ragContext,
         },

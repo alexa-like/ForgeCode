@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Eye, Monitor, RefreshCw, Smartphone, Tablet, Terminal } from 'lucide-react';
+import { getApiBase, initApiBridge } from '../lib/api';
 
 interface ConsoleEntry {
   id: string;
@@ -24,6 +25,11 @@ export function LivePreviewPane({
   const [viewport, setViewport] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   const [logs, setLogs] = useState<ConsoleEntry[]>([]);
   const [showConsole, setShowConsole] = useState(true);
+  const [apiBase, setApiBase] = useState<string>(() => getApiBase());
+
+  useEffect(() => {
+    initApiBridge().then((base) => setApiBase(base));
+  }, []);
 
   useEffect(() => {
     const handler = (ev: MessageEvent) => {
@@ -61,7 +67,7 @@ export function LivePreviewPane({
 
   const frameWidth =
     viewport === 'desktop' ? '100%' : viewport === 'tablet' ? '768px' : '390px';
-  const previewSrc = `/api/preview/raw/${previewEntry}?rev=${previewRevision}`;
+  const previewSrc = `${apiBase}/api/preview/raw/${previewEntry}?rev=${previewRevision}`;
 
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-[var(--fc-canvas)]">

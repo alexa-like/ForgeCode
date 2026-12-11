@@ -20,6 +20,7 @@ import {
 } from './server/vectorService.js';
 import {
   checkOllamaStatus,
+  runTerminalCommand,
   streamAgentTurn,
   validateLocalOllamaUrl,
 } from './server/agentService.js';
@@ -125,6 +126,22 @@ async function bootstrap() {
     }
   });
 
+  // PC Terminal command runner confined to opened workspace directory
+  app.post('/api/terminal/run', async (req, res) => {
+    try {
+      const { command } = req.body as { command?: string };
+      if (!command || !command.trim()) {
+        res.status(400).json({ error: 'Command cannot be empty.' });
+        return;
+      }
+      const cwd = getWorkspaceRoot();
+      const result = await runTerminalCommand(command.trim(), cwd);
+      res.json({ ...result, cwd });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Terminal execution failed' });
+    }
+  });
+
   // LanceDB vector endpoints
   app.get('/api/vector/stats', (req, res) => {
     const embeddingModel = String(req.query.embeddingModel || 'nomic-embed-text');
@@ -200,6 +217,7 @@ async function bootstrap() {
         embeddingModel,
         useVectorRag,
         autoApplyEdits,
+        autoRunTerminal,
         activeFilePath,
       } = req.body as {
         prompt?: string;
@@ -208,6 +226,7 @@ async function bootstrap() {
         embeddingModel?: string;
         useVectorRag?: boolean;
         autoApplyEdits?: boolean;
+        autoRunTerminal?: boolean;
         activeFilePath?: string;
       };
 
@@ -225,6 +244,7 @@ async function bootstrap() {
           embeddingModel: embeddingModel || 'nomic-embed-text',
           useVectorRag: useVectorRag !== false,
           autoApplyEdits: Boolean(autoApplyEdits),
+          autoRunTerminal: Boolean(autoRunTerminal),
           activeFilePath,
           abortSignal: abortController.signal,
         },

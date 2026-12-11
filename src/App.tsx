@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Palette } from 'lucide-react';
+import { apiFetch, initApiBridge } from './lib/api';
 import { AgentPanel } from './components/AgentPanel';
 import { CodeEditorPane } from './components/CodeEditorPane';
 import { DiffReviewerPane } from './components/DiffReviewerPane';
 import { FileSidebar } from './components/FileSidebar';
 import { LivePreviewPane } from './components/LivePreviewPane';
+import { TerminalPane } from './components/TerminalPane';
 import { ThemeCustomizerDrawer } from './components/ThemeCustomizerDrawer';
 import { VectorIndexPane } from './components/VectorIndexPane';
 import { applyThemeToRoot, BUILTIN_THEME_PRESETS } from './themes/presets';
@@ -14,6 +16,8 @@ import type {
   FileNode,
   OllamaStatus,
   OpenTab,
+  TerminalCommandProposal,
+  TerminalEntry,
   ThemePreset,
   ThemeTokens,
   VectorChunkHit,
@@ -21,7 +25,7 @@ import type {
   WorkspaceInfo,
 } from './types/ide';
 
-type CenterView = 'editor' | 'diffs' | 'preview' | 'vector';
+type CenterView = 'editor' | 'diffs' | 'terminal' | 'preview' | 'vector';
 
 const STORAGE_THEME_KEY = 'forgecode-active-theme';
 const STORAGE_CUSTOM_THEMES_KEY = 'forgecode-custom-themes';
@@ -102,6 +106,10 @@ export default function App() {
 
   const [useVectorRag, setUseVectorRag] = useState<boolean>(true);
   const [autoApplyEdits, setAutoApplyEdits] = useState<boolean>(false);
+  const [autoRunTerminal, setAutoRunTerminal] = useState<boolean>(false);
+  const [terminalProposals, setTerminalProposals] = useState<TerminalCommandProposal[]>([]);
+  const [terminalHistory, setTerminalHistory] = useState<TerminalEntry[]>([]);
+  const [isRunningCommand, setIsRunningCommand] = useState<boolean>(false);
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
   const streamAbortRef = useRef<AbortController | null>(null);
@@ -138,7 +146,7 @@ export default function App() {
     }
 
     try {
-      const res = await fetch(`/api/workspace/file?path=${encodeURIComponent(relPath)}`);
+      const res = await apiFetch(`/api/workspace/file?path=${encodeURIComponent(relPath)}`);
       if (!res.ok) {
         const err = (await res.json()) as { error?: string };
         showToast(err.error || `Unable to open ${relPath}`);
@@ -164,7 +172,7 @@ export default function App() {
 
   const refreshOllama = useCallback(async (urlToCheck = ollamaUrl) => {
     try {
-      const res = await fetch(`/api/ollama/status?url=${encodeURIComponent(urlToCheck)}`);
+      const res = await apiFetch(`/api/ollama/status?url=${encodeURIComponent(urlToCheck)}`);
       if (!res.ok) return;
       const status = (await res.json()) as OllamaStatus;
       setOllamaStatus(status);
@@ -185,7 +193,7 @@ export default function App() {
 
   const refreshVectorStats = useCallback(async () => {
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/vector/stats?embeddingModel=${encodeURIComponent(embeddingModel)}`,
       );
       if (res.ok) {
@@ -199,7 +207,7 @@ export default function App() {
 
   const loadWorkspace = useCallback(async () => {
     try {
-      const res = await fetch('/api/workspace');
+      const res = await apiFetch('/api/workspace');
       if (!res.ok) return;
       const data = (await res.json()) as {
         info: WorkspaceInfo;
@@ -223,14 +231,16 @@ export default function App() {
   }, [openFile, openTabs.length, showToast]);
 
   useEffect(() => {
-    loadWorkspace();
-    refreshOllama();
-    refreshVectorStats();
+    initApiBridge().then(() => {
+      loadWorkspace();
+      refreshOllama();
+      refreshVectorStats();
+    });
   }, []);
 
   const handleOpenWorkspacePath = async (rootPath: string) => {
     try {
-      const res = await fetch('/api/workspace/open', {
+      const res = await apiFetch('/api/workspace/open', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rootPath }),
@@ -249,6 +259,7 @@ export default function App() {
       setOpenTabs([]);
       setActiveTabPath(null);
       setDiffProposals([]);
+      setTerminalProposals([]);
       setPreviewRevision((r) => r + 1);
       await refreshVectorStats();
       showToast(`Opened workspace: ${data.info.name}`);
@@ -261,7 +272,7 @@ export default function App() {
     const tab = openTabs.find((t) => t.path === relPath);
     if (!tab) return;
     try {
-      const res = await fetch('/api/workspace/file', {
+      const res = await apiFetch('/api/workspace/file', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: relPath, content: tab.content }),
@@ -284,7 +295,7 @@ export default function App() {
 
   const handleCreateFile = async (relPath: string) => {
     try {
-      const res = await fetch('/api/workspace/file', {
+      const res = await apiFetch('/api/workspace/file', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: relPath, content: '' }),
@@ -304,7 +315,7 @@ export default function App() {
 
   const handleDeleteFile = async (relPath: string) => {
     try {
-      const res = await fetch(`/api/workspace/file?path=${encodeURIComponent(relPath)}`, {
+      const res = await apiFetch(`/api/workspace/file?path=${encodeURIComponent(relPath)}`, {
         method: 'DELETE',
       });
       const data = (await res.json()) as { tree?: FileNode[]; error?: string };
@@ -327,7 +338,7 @@ export default function App() {
   const handleIndexWorkspace = async () => {
     setIsIndexing(true);
     try {
-      const res = await fetch('/api/vector/index', {
+      const res = await apiFetch('/api/vector/index', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ollamaUrl, embeddingModel }),
@@ -348,7 +359,7 @@ export default function App() {
 
   const handleSearchVectors = async (query: string): Promise<VectorChunkHit[]> => {
     try {
-      const res = await fetch('/api/vector/query', {
+      const res = await apiFetch('/api/vector/query', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query, ollamaUrl, embeddingModel, limit: 6 }),
@@ -370,7 +381,7 @@ export default function App() {
     if (!proposal || proposal.status !== 'pending') return;
 
     try {
-      const res = await fetch('/api/workspace/file', {
+      const res = await apiFetch('/api/workspace/file', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -411,6 +422,70 @@ export default function App() {
     );
   };
 
+  const handleRunTerminalCommand = async (command: string, proposalId?: string) => {
+    if (!command.trim() || isRunningCommand) return;
+    setIsRunningCommand(true);
+    try {
+      const res = await apiFetch('/api/terminal/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command }),
+      });
+      const data = (await res.json()) as {
+        stdout?: string;
+        stderr?: string;
+        exitCode?: number | null;
+        durationMs?: number;
+        cwd?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        showToast(data.error || 'Terminal command failed.');
+        return;
+      }
+      const entry: TerminalEntry = {
+        id: `term-${Date.now()}`,
+        command,
+        cwd: data.cwd || workspaceInfo.rootPath,
+        stdout: data.stdout || '',
+        stderr: data.stderr || '',
+        exitCode: data.exitCode ?? null,
+        durationMs: data.durationMs || 0,
+        timestamp: Date.now(),
+      };
+      setTerminalHistory((prev) => [entry, ...prev]);
+
+      if (proposalId) {
+        setTerminalProposals((prev) =>
+          prev.map((p) =>
+            p.id === proposalId
+              ? {
+                  ...p,
+                  status: 'executed',
+                  stdout: entry.stdout,
+                  stderr: entry.stderr,
+                  exitCode: entry.exitCode,
+                }
+              : p,
+          ),
+        );
+      }
+
+      setPreviewRevision((r) => r + 1);
+      loadWorkspace();
+    } catch {
+      showToast('Failed to execute command in PC Terminal.');
+    } finally {
+      setIsRunningCommand(false);
+    }
+  };
+
+  const handleRejectTerminalProposal = (id: string) => {
+    setTerminalProposals((prev) =>
+      prev.map((p) => (p.id === id ? { ...p, status: 'rejected' } : p)),
+    );
+  };
+
   const handleSendPrompt = async (prompt: string) => {
     const userMsgId = `u-${Date.now()}`;
     const assistantMsgId = `a-${Date.now()}`;
@@ -431,6 +506,7 @@ export default function App() {
         toolTraces: [],
         ragHits: [],
         proposedDiffIds: [],
+        proposedTerminalIds: [],
       },
     ]);
 
@@ -439,7 +515,7 @@ export default function App() {
     setIsStreaming(true);
 
     try {
-      const res = await fetch('/api/agent/stream', {
+      const res = await apiFetch('/api/agent/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -449,6 +525,7 @@ export default function App() {
           embeddingModel,
           useVectorRag,
           autoApplyEdits,
+          autoRunTerminal,
           activeFilePath: activeTabPath,
         }),
         signal: abortController.signal,
@@ -484,7 +561,7 @@ export default function App() {
               message?: string;
               hits?: VectorChunkHit[];
               trace?: NonNullable<AgentMessage['toolTraces']>[number];
-              proposal?: DiffProposal;
+              proposal?: DiffProposal | TerminalCommandProposal;
             };
 
             if (ev.type === 'mode' && ev.label) {
@@ -522,7 +599,7 @@ export default function App() {
                 ),
               );
             } else if (ev.type === 'diff_proposal' && ev.proposal) {
-              const proposal = ev.proposal;
+              const proposal = ev.proposal as DiffProposal;
               setDiffProposals((prev) => [proposal, ...prev]);
               setMessages((prev) =>
                 prev.map((m) =>
@@ -547,6 +624,39 @@ export default function App() {
                       : t,
                   ),
                 );
+                setPreviewRevision((r) => r + 1);
+                loadWorkspace();
+              }
+            } else if (ev.type === 'terminal_proposal' && ev.proposal) {
+              const tProposal = ev.proposal as TerminalCommandProposal;
+              setTerminalProposals((prev) => [tProposal, ...prev]);
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        proposedTerminalIds: [
+                          ...(m.proposedTerminalIds || []),
+                          tProposal.id,
+                        ],
+                      }
+                    : m,
+                ),
+              );
+              if (tProposal.status === 'executed') {
+                setTerminalHistory((prev) => [
+                  {
+                    id: `exec-${tProposal.id}`,
+                    command: tProposal.command,
+                    cwd: workspaceInfo.rootPath,
+                    stdout: tProposal.stdout || '',
+                    stderr: tProposal.stderr || '',
+                    exitCode: tProposal.exitCode ?? null,
+                    durationMs: 0,
+                    timestamp: tProposal.createdAt,
+                  },
+                  ...prev,
+                ]);
                 setPreviewRevision((r) => r + 1);
                 loadWorkspace();
               }
@@ -616,6 +726,7 @@ export default function App() {
   };
 
   const pendingDiffCount = diffProposals.filter((p) => p.status === 'pending').length;
+  const pendingTerminalCount = terminalProposals.filter((p) => p.status === 'pending').length;
   const allPresets = [...BUILTIN_THEME_PRESETS, ...customThemes];
 
   return (
@@ -633,6 +744,13 @@ export default function App() {
               {
                 id: 'diffs',
                 label: pendingDiffCount > 0 ? `Diff Review (${pendingDiffCount})` : 'Diff Review',
+              },
+              {
+                id: 'terminal',
+                label:
+                  pendingTerminalCount > 0
+                    ? `PC Terminal (${pendingTerminalCount})`
+                    : 'PC Terminal',
               },
               { id: 'preview', label: 'Live Preview' },
               { id: 'vector', label: 'Vector Index' },
@@ -722,6 +840,18 @@ export default function App() {
             />
           )}
 
+          {centerView === 'terminal' && (
+            <TerminalPane
+              workspaceRoot={workspaceInfo.rootPath}
+              proposals={terminalProposals}
+              entries={terminalHistory}
+              isRunning={isRunningCommand}
+              onRunCommand={handleRunTerminalCommand}
+              onRejectProposal={handleRejectTerminalProposal}
+              onClearHistory={() => setTerminalHistory([])}
+            />
+          )}
+
           {centerView === 'preview' && (
             <LivePreviewPane
               hasHtmlPreview={workspaceInfo.hasHtmlPreview}
@@ -754,14 +884,18 @@ export default function App() {
           onToggleVectorRag={() => setUseVectorRag((v) => !v)}
           autoApplyEdits={autoApplyEdits}
           onToggleAutoApplyEdits={() => setAutoApplyEdits((v) => !v)}
+          autoRunTerminal={autoRunTerminal}
+          onToggleAutoRunTerminal={() => setAutoRunTerminal((v) => !v)}
           activeFilePath={activeTabPath}
           messages={messages}
           isStreaming={isStreaming}
           pendingDiffCount={pendingDiffCount}
+          pendingTerminalCount={pendingTerminalCount}
           onRefreshOllama={() => refreshOllama(ollamaUrl)}
           onSendPrompt={handleSendPrompt}
           onStopStream={handleStopStream}
           onOpenDiffView={() => setCenterView('diffs')}
+          onOpenTerminalView={() => setCenterView('terminal')}
         />
       </div>
 

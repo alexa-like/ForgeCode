@@ -10,6 +10,7 @@ import {
   Settings2,
   ShieldCheck,
   Square,
+  Terminal,
   Wrench,
 } from 'lucide-react';
 import type { AgentMessage, OllamaStatus } from '../types/ide';
@@ -26,14 +27,18 @@ interface AgentPanelProps {
   onToggleVectorRag: () => void;
   autoApplyEdits: boolean;
   onToggleAutoApplyEdits: () => void;
+  autoRunTerminal: boolean;
+  onToggleAutoRunTerminal: () => void;
   activeFilePath: string | null;
   messages: AgentMessage[];
   isStreaming: boolean;
   pendingDiffCount: number;
+  pendingTerminalCount: number;
   onRefreshOllama: () => void;
   onSendPrompt: (prompt: string) => void;
   onStopStream: () => void;
   onOpenDiffView: () => void;
+  onOpenTerminalView: () => void;
 }
 
 const STARTER_PROMPTS = [
@@ -54,14 +59,18 @@ export function AgentPanel({
   onToggleVectorRag,
   autoApplyEdits,
   onToggleAutoApplyEdits,
+  autoRunTerminal,
+  onToggleAutoRunTerminal,
   activeFilePath,
   messages,
   isStreaming,
   pendingDiffCount,
+  pendingTerminalCount,
   onRefreshOllama,
   onSendPrompt,
   onStopStream,
   onOpenDiffView,
+  onOpenTerminalView,
 }: AgentPanelProps) {
   const [promptInput, setPromptInput] = useState('');
   const [showConfig, setShowConfig] = useState(false);
@@ -177,8 +186,8 @@ export function AgentPanel({
         )}
 
         {/* Quick Mode Controls */}
-        <div className="flex items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={onToggleVectorRag}
@@ -201,18 +210,41 @@ export function AgentPanel({
             >
               {autoApplyEdits ? 'Auto-Apply Edits' : 'Diff Review Gate'}
             </button>
-          </div>
-
-          {pendingDiffCount > 0 && (
             <button
               type="button"
-              onClick={onOpenDiffView}
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fc-accent)] hover:underline whitespace-nowrap"
+              onClick={onToggleAutoRunTerminal}
+              className={`px-2 py-1 rounded border text-[11px] font-medium transition-colors whitespace-nowrap ${
+                autoRunTerminal
+                  ? 'border-amber-500 text-amber-400 bg-[var(--fc-elevated)]'
+                  : 'border-[var(--fc-border)] text-[var(--fc-muted)]'
+              }`}
             >
-              <FileDiff className="w-3 h-3" />
-              {pendingDiffCount} Pending
+              {autoRunTerminal ? 'Auto-Run Terminal' : 'Terminal Gate'}
             </button>
-          )}
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            {pendingDiffCount > 0 && (
+              <button
+                type="button"
+                onClick={onOpenDiffView}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fc-accent)] hover:underline whitespace-nowrap"
+              >
+                <FileDiff className="w-3 h-3" />
+                {pendingDiffCount} Pending
+              </button>
+            )}
+            {pendingTerminalCount > 0 && (
+              <button
+                type="button"
+                onClick={onOpenTerminalView}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fc-accent)] hover:underline whitespace-nowrap"
+              >
+                <Terminal className="w-3 h-3" />
+                {pendingTerminalCount} Cmd
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -300,16 +332,30 @@ export function AgentPanel({
                   {msg.content || (isStreaming ? 'Thinking...' : '')}
                 </div>
 
-                {msg.proposedDiffIds && msg.proposedDiffIds.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={onOpenDiffView}
-                    className="mt-2.5 inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)]"
-                  >
-                    <FileDiff className="w-3.5 h-3.5" />
-                    Inspect Proposed Diff ({msg.proposedDiffIds.length})
-                  </button>
-                )}
+                {(msg.proposedDiffIds?.length || msg.proposedTerminalIds?.length) ? (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    {msg.proposedDiffIds && msg.proposedDiffIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={onOpenDiffView}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)]"
+                      >
+                        <FileDiff className="w-3.5 h-3.5" />
+                        Inspect Proposed Diff ({msg.proposedDiffIds.length})
+                      </button>
+                    )}
+                    {msg.proposedTerminalIds && msg.proposedTerminalIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={onOpenTerminalView}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border border-[var(--fc-accent)] text-[var(--fc-accent)] hover:bg-[var(--fc-elevated)] transition-colors"
+                      >
+                        <Terminal className="w-3.5 h-3.5" />
+                        Inspect in PC Terminal ({msg.proposedTerminalIds.length})
+                      </button>
+                    )}
+                  </div>
+                ) : null}
               </div>
             </div>
           ))

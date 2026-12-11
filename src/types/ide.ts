@@ -86,6 +86,7 @@ export interface AgentMessage {
   toolTraces?: AgentToolTrace[];
   ragHits?: VectorChunkHit[];
   proposedDiffIds?: string[];
+  proposedTerminalIds?: string[];
 }
 
 export interface ThemeTokens {
@@ -111,3 +112,26 @@ export interface ThemePreset {
   editorFontSize: number;
   tokens: ThemeTokens;
 }
+
+export interface TerminalCommandProposal {
+  id: string;
+  command: string;
+  reason: string;
+  status: 'pending' | 'executed' | 'rejected';
+  stdout?: string;
+  stderr?: string;
+  exitCode?: number | null;
+  createdAt: number;
+}
+
+export interface TerminalEntry {
+  id: string;
+  command: string;
+  cwd: string;
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  durationMs: number;
+  timestamp: number;
+}
+

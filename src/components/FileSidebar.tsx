@@ -10,6 +10,7 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
+import { isTauriDesktop, pickNativeWorkspaceFolder } from '../lib/api';
 import type { FileNode, VectorChunkHit, VectorIndexStats } from '../types/ide';
 
 interface FileSidebarProps {
@@ -173,11 +174,18 @@ export function FileSidebar({
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              onClick={() => {
+              onClick={async () => {
+                if (isTauriDesktop()) {
+                  const chosen = await pickNativeWorkspaceFolder();
+                  if (chosen) {
+                    onOpenWorkspacePath(chosen);
+                    return;
+                  }
+                }
                 setFolderDraft(workspaceRoot);
                 setShowFolderInput((v) => !v);
               }}
-              title="Open local directory path"
+              title="Open local project folder"
               className="p-1.5 rounded border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] transition-colors"
             >
               <FolderOpen className="w-3.5 h-3.5" />
