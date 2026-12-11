@@ -6,13 +6,19 @@ import { spawn } from 'child_process';
 import type {
   AgentToolTrace,
   DiffProposal,
+  FileNode,
   OllamaModelInfo,
   OllamaStatus,
   TerminalCommandProposal,
   VectorChunkHit,
+  WorkspaceInfo,
 } from '../src/types/ide.js';
 import {
+  createFolderSafe,
+  getFileTree,
+  getWorkspaceInfo,
   getWorkspaceRoot,
+  initWorkspaceProject,
   listAllCodeFilePaths,
   readFileSafe,
   resolveConfinedPath,
@@ -27,6 +33,7 @@ export type AgentSseEvent =
   | { type: 'text_delta'; delta: string }
   | { type: 'diff_proposal'; proposal: DiffProposal }
   | { type: 'terminal_proposal'; proposal: TerminalCommandProposal }
+  | { type: 'workspace_updated'; info: WorkspaceInfo; tree: FileNode[] }
   | { type: 'done' }
   | { type: 'error'; message: string };
 
@@ -331,17 +338,42 @@ export function parseSingleToolCallValue(val: unknown): {
     obj.tool;
   if (!rawName || typeof rawName !== 'string') return null;
 
-  const validTools = ['read_file', 'propose_file_edit', 'run_terminal', 'Read', 'Edit', 'Bash'];
+  const validTools = [
+    'init_workspace',
+    'init_project',
+    'create_project',
+    'create_file',
+    'write_file',
+    'create_folder',
+    'make_directory',
+    'mkdir',
+    'read_file',
+    'propose_file_edit',
+    'edit_file',
+    'run_terminal',
+    'terminal',
+    'Read',
+    'Edit',
+    'Write',
+    'Bash',
+    'bash',
+  ];
   if (!validTools.includes(rawName)) return null;
 
   const normalizedName =
-    rawName === 'Read'
-      ? 'read_file'
-      : rawName === 'Edit'
-        ? 'propose_file_edit'
-        : rawName === 'Bash'
-          ? 'run_terminal'
-          : rawName;
+    rawName === 'init_project' || rawName === 'create_project'
+      ? 'init_workspace'
+      : rawName === 'write_file' || rawName === 'Write'
+        ? 'create_file'
+        : rawName === 'make_directory' || rawName === 'mkdir'
+          ? 'create_folder'
+          : rawName === 'Read'
+            ? 'read_file'
+            : rawName === 'Edit' || rawName === 'edit_file'
+              ? 'propose_file_edit'
+              : rawName === 'Bash' || rawName === 'bash' || rawName === 'terminal'
+                ? 'run_terminal'
+                : rawName;
 
   let rawArgs =
     obj.arguments ||
@@ -460,9 +492,136 @@ async function executeAgentTool(
 ): Promise<string> {
   const traceId = crypto.randomUUID();
 
+  if (name === 'init_workspace') {
+    const rawProjectName = String(args.name || args.projectName || args.project || 'my-project');
+    const parentDir = typeof args.path === 'string' && args.path ? String(args.path) : undefined;
+    emit({
+      type: 'tool_trace',
+      trace: {
+        id: traceId,
+        toolName: 'Project',
+        inputSummary: `Initialize ${rawProjectName}`,
+        status: 'running',
+      },
+    });
+    try {
+      const { info, tree } = initWorkspaceProject(rawProjectName, parentDir);
+      emit({ type: 'workspace_updated', info, tree });
+      emit({
+        type: 'tool_trace',
+        trace: {
+          id: traceId,
+          toolName: 'Project',
+          inputSummary: `Initialized ${info.name}`,
+          status: 'completed',
+          outputSummary: info.rootPath,
+        },
+      });
+      return `Initialized project workspace "${info.name}" at ${info.rootPath}. You can now create files and folders in this project.`;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Init project failed';
+      emit({
+        type: 'tool_trace',
+        trace: {
+          id: traceId,
+          toolName: 'Project',
+          inputSummary: rawProjectName,
+          status: 'error',
+          outputSummary: msg,
+        },
+      });
+      return `Error initializing project: ${msg}`;
+    }
+  }
+
+  if (name === 'create_file') {
+    let currentRoot = getWorkspaceRoot();
+    if (!currentRoot) {
+      const initRes = initWorkspaceProject('my-project');
+      currentRoot = initRes.info.rootPath;
+      emit({ type: 'workspace_updated', info: initRes.info, tree: initRes.tree });
+    }
+
+    const rawPath = String(args.path || args.filePath || '');
+    let relPath = '';
+    try {
+      relPath = toRelWorkspacePath(rawPath, currentRoot);
+    } catch {
+      relPath = rawPath.replace(/^[/\\]+/, '');
+    }
+
+    const content = String(args.content || args.code || '');
+    const summary = String(args.summary || `Create ${relPath}`);
+
+    writeFileSafe(relPath, content);
+
+    const proposal: DiffProposal = {
+      id: crypto.randomUUID(),
+      filePath: relPath,
+      originalContent: '',
+      proposedContent: content,
+      summary,
+      status: autoApplyEdits ? 'applied' : 'pending',
+      createdAt: Date.now(),
+    };
+
+    emit({
+      type: 'tool_trace',
+      trace: {
+        id: traceId,
+        toolName: 'Write',
+        inputSummary: relPath,
+        status: 'completed',
+        outputSummary: `${content.length} bytes written to PC`,
+      },
+    });
+    emit({ type: 'diff_proposal', proposal });
+
+    return `Successfully created file "${relPath}" on PC (${content.length} bytes).`;
+  }
+
+  if (name === 'create_folder') {
+    let currentRoot = getWorkspaceRoot();
+    if (!currentRoot) {
+      const initRes = initWorkspaceProject('my-project');
+      currentRoot = initRes.info.rootPath;
+      emit({ type: 'workspace_updated', info: initRes.info, tree: initRes.tree });
+    }
+
+    const rawPath = String(args.path || args.folderPath || args.dir || '');
+    try {
+      const createdRel = createFolderSafe(rawPath);
+      emit({
+        type: 'tool_trace',
+        trace: {
+          id: traceId,
+          toolName: 'Folder',
+          inputSummary: createdRel,
+          status: 'completed',
+          outputSummary: 'Directory created',
+        },
+      });
+      return `Successfully created directory "${createdRel}" on PC.`;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Folder creation failed';
+      emit({
+        type: 'tool_trace',
+        trace: {
+          id: traceId,
+          toolName: 'Folder',
+          inputSummary: rawPath,
+          status: 'error',
+          outputSummary: msg,
+        },
+      });
+      return `Error creating directory "${rawPath}": ${msg}`;
+    }
+  }
+
   if (name === 'read_file') {
-    if (!workspaceRoot) {
-      return 'Error: No project folder is open. Ask the user to click "Open Project Folder" in the sidebar first.';
+    const currentRoot = getWorkspaceRoot() || workspaceRoot;
+    if (!currentRoot) {
+      return 'Error: No project folder is open yet. Call init_workspace first.';
     }
     const targetPath = String(args.path || '');
     emit({
@@ -504,15 +663,18 @@ async function executeAgentTool(
   }
 
   if (name === 'propose_file_edit') {
-    if (!workspaceRoot) {
-      return 'Error: No project folder is open.';
+    let currentRoot = getWorkspaceRoot() || workspaceRoot;
+    if (!currentRoot) {
+      const initRes = initWorkspaceProject('my-project');
+      currentRoot = initRes.info.rootPath;
+      emit({ type: 'workspace_updated', info: initRes.info, tree: initRes.tree });
     }
     const rawPath = String(args.path || '');
     let relPath = '';
     try {
-      relPath = toRelWorkspacePath(rawPath, workspaceRoot);
+      relPath = toRelWorkspacePath(rawPath, currentRoot);
     } catch {
-      return `Error: path escapes workspace boundary: ${rawPath}`;
+      relPath = rawPath.replace(/^[/\\]+/, '');
     }
 
     let original = '';
@@ -560,7 +722,7 @@ async function executeAgentTool(
   if (name === 'run_terminal') {
     const cmd = String(args.command || '');
     const reason = String(args.reason || 'Run workspace terminal command');
-    const execCwd = workspaceRoot || os.homedir();
+    const execCwd = getWorkspaceRoot() || workspaceRoot || os.homedir();
 
     if (autoRunTerminal) {
       emit({
@@ -644,7 +806,7 @@ async function runOllamaNativeChat(
   },
   emit: (event: AgentSseEvent) => void,
 ): Promise<void> {
-  emit({ type: 'mode', label: `Ollama Native Chat (${params.model})` });
+  emit({ type: 'mode', label: `Ollama Agent (${params.model})` });
 
   const tools: Array<{
     type: 'function';
@@ -653,16 +815,68 @@ async function runOllamaNativeChat(
       description: string;
       parameters: Record<string, unknown>;
     };
-  }> = [];
-
-  // ONLY provide file tools if a workspace root is actually opened!
-  if (params.workspaceRoot) {
-    tools.push({
+  }> = [
+    {
+      type: 'function',
+      function: {
+        name: 'init_workspace',
+        description:
+          'Initialize a new project folder on the user PC and set it as the active workspace. Call this whenever no project folder is open and the user asks to create or scaffold a new app, website, or project.',
+        parameters: {
+          type: 'object',
+          properties: {
+            name: {
+              type: 'string',
+              description: 'Project name without spaces (e.g. telegram-bot, react-website, python-tool)',
+            },
+            description: { type: 'string', description: 'Short summary of the project' },
+          },
+          required: ['name'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'create_file',
+        description:
+          'Create a new file with complete, runnable code on the user computer. Always write full, production-ready code with all imports and logic.',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: {
+              type: 'string',
+              description: 'Relative file path inside the workspace (e.g. package.json, src/App.tsx, index.html, bot.js)',
+            },
+            content: { type: 'string', description: 'Complete file content code' },
+            summary: { type: 'string', description: 'Brief summary of what this file does' },
+          },
+          required: ['path', 'content'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'create_folder',
+        description: 'Create a new directory or folder inside the workspace on the user computer.',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: {
+              type: 'string',
+              description: 'Relative directory path to create (e.g. src/components, public, assets)',
+            },
+          },
+          required: ['path'],
+        },
+      },
+    },
+    {
       type: 'function',
       function: {
         name: 'read_file',
-        description:
-          'Read a file inside the open project workspace. Only call this when you need to read a specific file for the user request. Never call for greetings or conversational chit-chat.',
+        description: 'Read an existing file inside the project workspace.',
         parameters: {
           type: 'object',
           properties: {
@@ -671,12 +885,12 @@ async function runOllamaNativeChat(
           required: ['path'],
         },
       },
-    });
-    tools.push({
+    },
+    {
       type: 'function',
       function: {
         name: 'propose_file_edit',
-        description: 'Propose or write complete updated content for a file in the workspace.',
+        description: 'Update or modify an existing file in the workspace with new content.',
         parameters: {
           type: 'object',
           properties: {
@@ -687,48 +901,50 @@ async function runOllamaNativeChat(
           required: ['path', 'content', 'summary'],
         },
       },
-    });
-  }
-
-  tools.push({
-    type: 'function',
-    function: {
-      name: 'run_terminal',
-      description:
-        'Run a shell/terminal command in the workspace directory (e.g. npm test, git status, ollama list).',
-      parameters: {
-        type: 'object',
-        properties: {
-          command: { type: 'string', description: 'Shell command to run' },
-          reason: { type: 'string', description: 'Why this command is needed' },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'run_terminal',
+        description:
+          'Execute a shell or PowerShell command on the user PC (e.g. npm install, npm run build, npx create-react-app, git status, python script.py).',
+        parameters: {
+          type: 'object',
+          properties: {
+            command: { type: 'string', description: 'Shell command to run' },
+            reason: { type: 'string', description: 'Why this command is needed' },
+          },
+          required: ['command'],
         },
-        required: ['command'],
       },
     },
-  });
+  ];
 
-  const fileList = params.workspaceRoot
-    ? listAllCodeFilePaths(params.workspaceRoot).slice(0, 40).join('\n')
+  const currentRoot = params.workspaceRoot || getWorkspaceRoot();
+  const fileList = currentRoot
+    ? listAllCodeFilePaths(currentRoot).slice(0, 40).join('\n')
     : '';
 
-  const workspaceLine = params.workspaceRoot
-    ? `Workspace folder: ${params.workspaceRoot}\nProject files in workspace:\n${fileList || '(empty workspace folder)'}`
-    : "No project workspace folder is open. If the user wants to read or edit code, advise them to click 'Open Project Folder' in the sidebar.";
+  const workspaceLine = currentRoot
+    ? `Workspace folder: ${currentRoot}\nProject files in workspace:\n${fileList || '(empty workspace folder)'}`
+    : "No project workspace folder is currently open. If the user asks to create or scaffold a new project or website, invoke `init_workspace` with the project name to create and open the folder on their PC.";
 
   const activeFileLine = params.activeFilePath ? `Active editor file: ${params.activeFilePath}` : '';
   const ragLine = params.ragContext ? `Relevant code context:\n${params.ragContext}` : '';
 
   const systemPrompt = [
-    'You are ForgeCode Local, an offline software development assistant.',
+    'You are ForgeCode Agent, an autonomous software development agent executing locally on the user\'s PC.',
+    'You are NOT a passive conversational chatbot. You have direct access to tools to create files, create folders, edit code, and execute terminal commands on the user\'s PC.',
     workspaceLine,
     activeFileLine,
     ragLine,
     '',
-    'RULES:',
-    "1. GREETINGS & CASUAL CHAT: If the user says 'hello', 'hi', 'how are you', or asks a general question, reply directly with friendly, helpful plain text. DO NOT invoke any tools for greetings or general conversation.",
-    "2. TOOL USAGE: Only invoke a tool when the user's task specifically requires reading, modifying, or executing files in the workspace.",
-    "3. NO GUESSING: Do not assume or guess filenames like 'README.md' unless they appear in the Project files list above or the user explicitly asks for them.",
-    '4. FORMAT: Never output raw JSON tool calls (like \'{"name": ...}\') in your message text. Always invoke tools properly.',
+    'CRITICAL AGENT RULES:',
+    '1. TAKE ACTION DIRECTLY: When the user asks you to create a project, website, bot, script, feature, or run code, DO NOT just write a guide or tell them to open their terminal. YOU MUST CALL TOOLS (`init_workspace`, `create_file`, `create_folder`, `propose_file_edit`, `run_terminal`) to actually build the project and create the files on their PC.',
+    '2. PROJECT CREATION: If no project folder is open and the user asks to create an app or website, call `init_workspace` first to create the directory, then call `create_file` and `create_folder` to generate all required files (package.json, HTML, CSS, source files), then call `run_terminal` to run npm install or setup commands.',
+    '3. COMPLETE CODE: Always write full, production-ready code in `create_file`. Never leave "TODO" or placeholders.',
+    '4. FORMAT: Always invoke tools properly. Never output raw JSON tool calls in plain text.',
+    '5. GREETINGS ONLY: Only reply in simple conversational text if the user purely says "hello", "hi", or asks a purely conceptual non-code question.',
   ]
     .filter(Boolean)
     .join('\n');

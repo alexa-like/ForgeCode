@@ -917,6 +917,20 @@ export default function App() {
                 setPreviewRevision((r) => r + 1);
                 loadWorkspace();
               }
+            } else if (ev.type === 'workspace_updated') {
+              const info = (ev as unknown as { info?: WorkspaceInfo }).info;
+              const tree = (ev as unknown as { tree?: FileNode[] }).tree;
+              if (info) {
+                setWorkspaceInfo(info);
+                try {
+                  localStorage.setItem(STORAGE_LAST_WORKSPACE_KEY, info.rootPath);
+                } catch {
+                  // ignore
+                }
+              }
+              if (tree) setFileTree(tree);
+              setPreviewRevision((r) => r + 1);
+              showToast(`Agent created & opened project: ${info?.name || 'Workspace'}`);
             } else if (ev.type === 'terminal_proposal' && ev.proposal) {
               const tProposal = ev.proposal as TerminalCommandProposal;
               setTerminalProposals((prev) => [tProposal, ...prev]);
@@ -1255,6 +1269,10 @@ export default function App() {
           onStopStream={handleStopStream}
           onOpenDiffView={() => setCenterView('diffs')}
           onOpenTerminalView={() => setCenterView('terminal')}
+          onRunTerminalCommand={(cmd) => {
+            handleRunTerminalCommand(cmd);
+            setCenterView('terminal');
+          }}
         />
       </div>
 

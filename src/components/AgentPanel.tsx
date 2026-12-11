@@ -2,10 +2,13 @@ import { memo, useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   Bot,
+  Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   Database,
   FileDiff,
+  Play,
   RefreshCw,
   RotateCcw,
   Send,
@@ -50,6 +53,7 @@ interface AgentPanelProps {
   onStopStream: () => void;
   onOpenDiffView: () => void;
   onOpenTerminalView: () => void;
+  onRunTerminalCommand?: (command: string) => void;
 }
 
 const STARTER_PROMPTS = [
@@ -58,12 +62,163 @@ const STARTER_PROMPTS = [
   'Run project tests or git status in the local PC terminal',
 ];
 
+function renderInlineMarkdown(text: string) {
+  const tokens = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+  return tokens.map((token, idx) => {
+    if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
+      return (
+        <code
+          key={idx}
+          className="px-1.5 py-0.5 mx-0.5 rounded bg-[var(--fc-surface)] border border-[var(--fc-border)] font-mono text-[11px] text-[var(--fc-accent)]"
+        >
+          {token.slice(1, -1)}
+        </code>
+      );
+    }
+    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+      return (
+        <strong key={idx} className="font-semibold text-[var(--fc-text)]">
+          {token.slice(2, -2)}
+        </strong>
+      );
+    }
+    return token;
+  });
+}
+
+function FormattedMessageContent({
+  content,
+  isActiveStream,
+  onRunTerminalCommand,
+  onOpenTerminalView,
+}: {
+  content: string;
+  isActiveStream: boolean;
+  onRunTerminalCommand?: (cmd: string) => void;
+  onOpenTerminalView?: () => void;
+}) {
+  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
+
+  const handleCopy = (code: string, idx: number) => {
+    navigator.clipboard.writeText(code).catch(() => {});
+    setCopiedIndex(idx);
+    setTimeout(() => {
+      setCopiedIndex((curr) => (curr === idx ? null : curr));
+    }, 2000);
+  };
+
+  const handleRun = (code: string) => {
+    if (onRunTerminalCommand) {
+      onRunTerminalCommand(code.trim());
+    }
+    if (onOpenTerminalView) {
+      onOpenTerminalView();
+    }
+  };
+
+  const parts: Array<{ type: 'text' | 'code'; text: string; lang?: string }> = [];
+  const regex = /```([a-zA-Z0-9_-]*)\n?([\s\S]*?)(?:```|$)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = regex.exec(content)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push({ type: 'text', text: content.slice(lastIndex, match.index) });
+    }
+    parts.push({
+      type: 'code',
+      lang: match[1] || '',
+      text: match[2].trimEnd(),
+    });
+    lastIndex = regex.lastIndex;
+  }
+
+  if (lastIndex < content.length) {
+    parts.push({ type: 'text', text: content.slice(lastIndex) });
+  }
+
+  return (
+    <div className="space-y-2 break-words font-sans text-xs">
+      {parts.map((part, i) => {
+        if (part.type === 'code') {
+          const isShell =
+            ['sh', 'bash', 'zsh', 'shell', 'cmd', 'powershell', 'terminal'].includes(
+              part.lang?.toLowerCase() || '',
+            ) ||
+            /^(npm|npx|pnpm|yarn|cargo|git|ollama|python|pip|curl|node|cd)\s/m.test(part.text);
+
+          const isCopied = copiedIndex === i;
+
+          return (
+            <div
+              key={i}
+              className="rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)] overflow-hidden my-2"
+            >
+              <div className="flex items-center justify-between px-2.5 py-1.5 bg-[var(--fc-canvas)] border-b border-[var(--fc-border)] text-[10px] font-mono text-[var(--fc-muted)]">
+                <span className="uppercase tracking-wider font-semibold text-[var(--fc-text)]">
+                  {part.lang || 'code'}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {isShell && onRunTerminalCommand && (
+                    <button
+                      type="button"
+                      onClick={() => handleRun(part.text)}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] hover:opacity-90 font-sans font-medium transition-opacity"
+                      title="Run command in PC Terminal"
+                    >
+                      <Play className="w-2.5 h-2.5 fill-current" />
+                      <span>Run in Terminal</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(part.text, i)}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--fc-border)] hover:bg-[var(--fc-elevated)] hover:text-[var(--fc-text)] font-sans transition-colors"
+                  >
+                    {isCopied ? (
+                      <>
+                        <Check className="w-2.5 h-2.5 text-[var(--fc-accent)]" />
+                        <span className="text-[var(--fc-accent)]">Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-2.5 h-2.5" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+              <pre className="p-2.5 font-mono text-[11px] leading-relaxed overflow-x-auto text-[var(--fc-text)] selection:bg-[var(--fc-accent)] selection:text-[var(--fc-accent-fg)]">
+                <code>{part.text}</code>
+              </pre>
+            </div>
+          );
+        }
+
+        return (
+          <div key={i} className="whitespace-pre-wrap leading-relaxed">
+            {renderInlineMarkdown(part.text)}
+            {i === parts.length - 1 && isActiveStream && (
+              <span
+                aria-hidden="true"
+                className="inline-block w-1.5 h-3.5 align-middle ml-0.5 bg-[var(--fc-accent)] animate-pulse"
+              />
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 interface AgentMessageCardProps {
   msg: AgentMessage;
   isActiveStream: boolean;
   elapsedMs: number;
   onOpenDiffView: () => void;
   onOpenTerminalView: () => void;
+  onRunTerminalCommand?: (command: string) => void;
 }
 
 const AgentMessageCard = memo(function AgentMessageCard({
@@ -72,6 +227,7 @@ const AgentMessageCard = memo(function AgentMessageCard({
   elapsedMs,
   onOpenDiffView,
   onOpenTerminalView,
+  onRunTerminalCommand,
 }: AgentMessageCardProps) {
   const estTokensPerSec =
     msg.role === 'assistant' &&
@@ -139,17 +295,14 @@ const AgentMessageCard = memo(function AgentMessageCard({
           </div>
         )}
 
-        <div className="whitespace-pre-wrap break-words font-sans">
+        <div>
           {msg.content ? (
-            <>
-              {msg.content}
-              {isActiveStream && (
-                <span
-                  aria-hidden="true"
-                  className="inline-block w-1.5 h-3.5 align-middle ml-0.5 bg-[var(--fc-accent)]"
-                />
-              )}
-            </>
+            <FormattedMessageContent
+              content={msg.content}
+              isActiveStream={isActiveStream}
+              onRunTerminalCommand={onRunTerminalCommand}
+              onOpenTerminalView={onOpenTerminalView}
+            />
           ) : isActiveStream ? (
             <span className="text-[var(--fc-muted)] font-mono tabular-nums">
               Waiting for first token... {(elapsedMs / 1000).toFixed(1)}s
@@ -220,6 +373,7 @@ export function AgentPanel({
   onStopStream,
   onOpenDiffView,
   onOpenTerminalView,
+  onRunTerminalCommand,
 }: AgentPanelProps) {
   const [promptInput, setPromptInput] = useState('');
   const [showConfig, setShowConfig] = useState(false);
@@ -613,6 +767,7 @@ export function AgentPanel({
                   elapsedMs={isActive ? elapsedMs : 0}
                   onOpenDiffView={onOpenDiffView}
                   onOpenTerminalView={onOpenTerminalView}
+                  onRunTerminalCommand={onRunTerminalCommand}
                 />
               );
             })

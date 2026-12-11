@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import type { FileNode, WorkspaceInfo } from '../src/types/ide.js';
 
@@ -49,8 +50,38 @@ export function setWorkspaceRoot(requestedPath: string): WorkspaceInfo {
   return getWorkspaceInfo();
 }
 
+export function initWorkspaceProject(
+  name: string,
+  parentDir?: string,
+): { info: WorkspaceInfo; tree: FileNode[] } {
+  const cleanName =
+    name
+      .trim()
+      .replace(/[^a-zA-Z0-9_.-]/g, '-')
+      .replace(/^-+|-+$/g, '') || 'my-project';
+  const baseDir =
+    parentDir && fs.existsSync(parentDir)
+      ? parentDir
+      : path.join(os.homedir(), 'ForgeProjects');
+
+  const targetDir = path.join(baseDir, cleanName);
+  fs.mkdirSync(targetDir, { recursive: true });
+  setWorkspaceRoot(targetDir);
+  return { info: getWorkspaceInfo(), tree: getFileTree().tree };
+}
+
+export function createFolderSafe(relativePath: string): string {
+  if (!currentWorkspaceRoot) {
+    initWorkspaceProject('my-project');
+  }
+  const root = requireWorkspaceRoot();
+  const target = resolveConfinedPath(relativePath, root);
+  fs.mkdirSync(target, { recursive: true });
+  return path.relative(root, target).split(path.sep).join('/');
+}
+
 export function resolveConfinedPath(relativePath: string, root?: string | null): string {
-  const activeRoot = root ?? requireWorkspaceRoot();
+  const activeRoot = root ?? (currentWorkspaceRoot || initWorkspaceProject('my-project').info.rootPath);
   const cleanRel = relativePath.replace(/^[/\\]+/, '');
   const resolvedRoot = path.resolve(activeRoot);
   const resolvedTarget = path.resolve(resolvedRoot, cleanRel);
