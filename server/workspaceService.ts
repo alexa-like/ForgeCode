@@ -2,10 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import type { FileNode, WorkspaceInfo } from '../src/types/ide.js';
 
-const DEFAULT_SAMPLE_ROOT = path.resolve(process.cwd(), 'workspace-sample');
-let currentWorkspaceRoot = fs.existsSync(DEFAULT_SAMPLE_ROOT)
-  ? DEFAULT_SAMPLE_ROOT
-  : process.cwd();
+let currentWorkspaceRoot: string | null = null;
 
 const IGNORED_DIRS = new Set([
   'node_modules',
@@ -24,12 +21,15 @@ const TEXT_EXTENSIONS = new Set([
   '.rs', '.toml', '.yml', '.yaml', '.py', '.sql', '.sh', '.env.example',
 ]);
 
-export function getWorkspaceRoot(): string {
+export function getWorkspaceRoot(): string | null {
   return currentWorkspaceRoot;
 }
 
-export function getSampleWorkspaceRoot(): string {
-  return DEFAULT_SAMPLE_ROOT;
+export function requireWorkspaceRoot(): string {
+  if (!currentWorkspaceRoot) {
+    throw new Error('No project folder is currently open. Open a local folder first.');
+  }
+  return currentWorkspaceRoot;
 }
 
 export function setWorkspaceRoot(requestedPath: string): WorkspaceInfo {
@@ -49,9 +49,10 @@ export function setWorkspaceRoot(requestedPath: string): WorkspaceInfo {
   return getWorkspaceInfo();
 }
 
-export function resolveConfinedPath(relativePath: string, root: string = currentWorkspaceRoot): string {
+export function resolveConfinedPath(relativePath: string, root?: string | null): string {
+  const activeRoot = root ?? requireWorkspaceRoot();
   const cleanRel = relativePath.replace(/^[/\\]+/, '');
-  const resolvedRoot = path.resolve(root);
+  const resolvedRoot = path.resolve(activeRoot);
   const resolvedTarget = path.resolve(resolvedRoot, cleanRel);
   if (
     resolvedTarget !== resolvedRoot &&
@@ -116,17 +117,31 @@ function walkDirectory(dirPath: string, rootPath: string, stats: { fileCount: nu
 }
 
 export function getFileTree(): { tree: FileNode[]; fileCount: number } {
+  if (!currentWorkspaceRoot) {
+    return { tree: [], fileCount: 0 };
+  }
   const stats = { fileCount: 0 };
   const tree = walkDirectory(currentWorkspaceRoot, currentWorkspaceRoot, stats);
   return { tree, fileCount: stats.fileCount };
 }
 
 export function getWorkspaceInfo(): WorkspaceInfo {
+  if (!currentWorkspaceRoot) {
+    return {
+      rootPath: '',
+      name: 'No Project Open',
+      hasWorkspace: false,
+      fileCount: 0,
+      hasHtmlPreview: false,
+      previewEntry: null,
+    };
+  }
+
   const { fileCount } = getFileTree();
   const candidates = ['index.html', 'public/index.html', 'dist/index.html'];
   let previewEntry: string | null = null;
   for (const candidate of candidates) {
-    const full = resolveConfinedPath(candidate);
+    const full = resolveConfinedPath(candidate, currentWorkspaceRoot);
     if (fs.existsSync(full) && fs.statSync(full).isFile()) {
       previewEntry = candidate;
       break;
@@ -136,7 +151,7 @@ export function getWorkspaceInfo(): WorkspaceInfo {
   return {
     rootPath: currentWorkspaceRoot,
     name: path.basename(currentWorkspaceRoot) || currentWorkspaceRoot,
-    isSampleWorkspace: currentWorkspaceRoot === DEFAULT_SAMPLE_ROOT,
+    hasWorkspace: true,
     fileCount,
     hasHtmlPreview: previewEntry !== null,
     previewEntry,
@@ -163,8 +178,9 @@ export function writeFileSafe(relativePath: string, content: string): { path: st
 }
 
 export function deleteFileSafe(relativePath: string): void {
-  const target = resolveConfinedPath(relativePath);
-  if (target === currentWorkspaceRoot) {
+  const root = requireWorkspaceRoot();
+  const target = resolveConfinedPath(relativePath, root);
+  if (target === root) {
     throw new Error('Cannot delete workspace root.');
   }
   if (!fs.existsSync(target)) {
@@ -173,17 +189,21 @@ export function deleteFileSafe(relativePath: string): void {
   fs.rmSync(target, { recursive: true, force: true });
 }
 
-export function listAllCodeFilePaths(dirPath: string = currentWorkspaceRoot): string[] {
+export function listAllCodeFilePaths(dirPath?: string): string[] {
+  const baseRoot = dirPath ?? currentWorkspaceRoot;
+  if (!baseRoot || !fs.existsSync(baseRoot)) {
+    return [];
+  }
   const results: string[] = [];
-  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  const entries = fs.readdirSync(baseRoot, { withFileTypes: true });
   for (const entry of entries) {
     if (IGNORED_DIRS.has(entry.name)) {
       continue;
     }
-    const full = path.join(dirPath, entry.name);
+    const full = path.join(baseRoot, entry.name);
     if (entry.isDirectory()) {
       results.push(...listAllCodeFilePaths(full));
-    } else if (entry.isFile() && isTextCodeFile(entry.name)) {
+    } else if (entry.isFile() && isTextCodeFile(entry.name) && currentWorkspaceRoot) {
       const stat = fs.statSync(full);
       if (stat.size <= 256 * 1024) {
         results.push(path.relative(currentWorkspaceRoot, full).split(path.sep).join('/'));

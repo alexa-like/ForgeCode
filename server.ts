@@ -1,11 +1,11 @@
 import express from 'express';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import {
   deleteFileSafe,
   getFileTree,
-  getSampleWorkspaceRoot,
   getWorkspaceInfo,
   getWorkspaceRoot,
   readFileSafe,
@@ -23,6 +23,7 @@ import {
   runTerminalCommand,
   streamAgentTurn,
   validateLocalOllamaUrl,
+  warmupOllamaModel,
 } from './server/agentService.js';
 
 const PORT = 3000;
@@ -72,11 +73,155 @@ async function bootstrap() {
     res.json({ ok: true, workspace: getWorkspaceInfo() });
   });
 
+  // GitHub Releases update check endpoint (desktop Tauri binary performs native silent install)
+  const DEFAULT_UPDATE_REPO = process.env.FORGECODE_UPDATE_REPO || 'alexa-like/ForgeCode';
+  let currentAppVersion = '0.1.0';
+  try {
+    const pkgRaw = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf-8'),
+    ) as { version?: string };
+    if (pkgRaw.version) currentAppVersion = pkgRaw.version;
+  } catch {
+    // Fallback to package baseline
+  }
+
+  function parseSemverTuple(raw: string): [number, number, number] | null {
+    const clean = raw.trim().replace(/^v/i, '').split(/[-+]/)[0] || '';
+    const parts = clean.split('.').map((p) => Number(p));
+    if (parts.length < 2 || parts.length > 3 || parts.some((n) => !Number.isInteger(n) || n < 0)) {
+      return null;
+    }
+    return [parts[0], parts[1], parts[2] ?? 0];
+  }
+
+  function isSemverGreater(latest: string, current: string): boolean {
+    const a = parseSemverTuple(latest);
+    const b = parseSemverTuple(current);
+    if (!a || !b) return latest !== current;
+    for (let i = 0; i < 3; i += 1) {
+      if (a[i] > b[i]) return true;
+      if (a[i] < b[i]) return false;
+    }
+    return false;
+  }
+
+  app.get('/api/app/update-check', async (req, res) => {
+    const rawRepo = String(req.query.repo || DEFAULT_UPDATE_REPO).trim() || DEFAULT_UPDATE_REPO;
+    const repoParts = rawRepo.split('/');
+    const validRepo =
+      repoParts.length === 2 &&
+      repoParts.every(
+        (p) =>
+          p.length > 0 &&
+          p.length <= 100 &&
+          p !== '.' &&
+          p !== '..' &&
+          /^[A-Za-z0-9_.-]+$/.test(p),
+      );
+
+    if (!validRepo) {
+      res.json({
+        currentVersion: currentAppVersion,
+        latestVersion: null,
+        updateAvailable: false,
+        repo: DEFAULT_UPDATE_REPO,
+        isDesktop: false,
+        error: 'Invalid GitHub repository format. Expected owner/repo.',
+      });
+      return;
+    }
+
+    try {
+      const ghRes = await fetch(`https://api.github.com/repos/${rawRepo}/releases?per_page=5`, {
+        headers: {
+          'User-Agent': 'ForgeCode-Local-Updater',
+          Accept: 'application/vnd.github+json',
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (!ghRes.ok) {
+        res.json({
+          currentVersion: currentAppVersion,
+          latestVersion: null,
+          updateAvailable: false,
+          repo: rawRepo,
+          isDesktop: false,
+          error: `GitHub Releases returned HTTP ${ghRes.status}`,
+        });
+        return;
+      }
+
+      const releases = (await ghRes.json()) as Array<{
+        tag_name?: string;
+        name?: string;
+        body?: string;
+        published_at?: string;
+        draft?: boolean;
+        prerelease?: boolean;
+        assets?: Array<{
+          name?: string;
+          browser_download_url?: string;
+        }>;
+      }>;
+
+      const rel = Array.isArray(releases)
+        ? releases.find((r) => !r.draft && !r.prerelease)
+        : undefined;
+
+      if (!rel) {
+        res.json({
+          currentVersion: currentAppVersion,
+          latestVersion: currentAppVersion,
+          updateAvailable: false,
+          repo: rawRepo,
+          isDesktop: false,
+        });
+        return;
+      }
+
+      const tagName = rel.tag_name || currentAppVersion;
+      const latestVersion = tagName.replace(/^v/i, '');
+      const assets = rel.assets || [];
+      const exeAsset =
+        assets.find((a) => (a.name || '').toLowerCase().endsWith('setup.exe')) ||
+        assets.find((a) => (a.name || '').toLowerCase().endsWith('.exe'));
+
+      res.json({
+        currentVersion: currentAppVersion,
+        latestVersion,
+        updateAvailable: Boolean(exeAsset?.browser_download_url) && isSemverGreater(latestVersion, currentAppVersion),
+        releaseName: rel.name || tagName,
+        releaseNotes: rel.body || '',
+        publishedAt: rel.published_at || '',
+        downloadUrl: exeAsset?.browser_download_url,
+        assetName: exeAsset?.name,
+        repo: rawRepo,
+        isDesktop: false,
+      });
+    } catch (err) {
+      res.json({
+        currentVersion: currentAppVersion,
+        latestVersion: null,
+        updateAvailable: false,
+        repo: rawRepo,
+        isDesktop: false,
+        error: err instanceof Error ? err.message : 'Unable to reach GitHub Releases',
+      });
+    }
+  });
+
+  app.post('/api/app/update-install', (_req, res) => {
+    res.status(400).json({
+      error: 'Automatic silent updates run inside the installed Windows ForgeCode Local .exe app.',
+    });
+  });
+
   // Workspace endpoints
   app.get('/api/workspace', (_req, res) => {
     const info = getWorkspaceInfo();
     const { tree } = getFileTree();
-    res.json({ info, tree, sampleRoot: getSampleWorkspaceRoot() });
+    res.json({ info, tree });
   });
 
   app.post('/api/workspace/open', (req, res) => {
@@ -126,7 +271,7 @@ async function bootstrap() {
     }
   });
 
-  // PC Terminal command runner confined to opened workspace directory
+  // PC Terminal command runner confined to opened workspace directory (or user home before folder open)
   app.post('/api/terminal/run', async (req, res) => {
     try {
       const { command } = req.body as { command?: string };
@@ -134,7 +279,7 @@ async function bootstrap() {
         res.status(400).json({ error: 'Command cannot be empty.' });
         return;
       }
-      const cwd = getWorkspaceRoot();
+      const cwd = getWorkspaceRoot() || os.homedir();
       const result = await runTerminalCommand(command.trim(), cwd);
       res.json({ ...result, cwd });
     } catch (err) {
@@ -187,11 +332,29 @@ async function bootstrap() {
     }
   });
 
-  // Ollama connection status
+  // Ollama connection status & GPU/RAM pre-warm
   app.get('/api/ollama/status', async (req, res) => {
     const ollamaUrl = String(req.query.url || 'http://127.0.0.1:11434');
     const status = await checkOllamaStatus(ollamaUrl);
     res.json(status);
+  });
+
+  app.post('/api/ollama/warmup', async (req, res) => {
+    const { ollamaUrl, model, contextLength, temperature, topP, repeatPenalty } = req.body as {
+      ollamaUrl?: string;
+      model?: string;
+      contextLength?: number;
+      temperature?: number;
+      topP?: number;
+      repeatPenalty?: number;
+    };
+    const result = await warmupOllamaModel(
+      ollamaUrl || 'http://127.0.0.1:11434',
+      model || 'qwen3-coder',
+      Number(contextLength) || 16384,
+      { temperature, topP, repeatPenalty },
+    );
+    res.json(result);
   });
 
   // Claude Agent SDK -> Ollama SSE stream
@@ -215,6 +378,10 @@ async function bootstrap() {
         ollamaUrl,
         model,
         embeddingModel,
+        contextLength,
+        temperature,
+        topP,
+        repeatPenalty,
         useVectorRag,
         autoApplyEdits,
         autoRunTerminal,
@@ -224,6 +391,10 @@ async function bootstrap() {
         ollamaUrl?: string;
         model?: string;
         embeddingModel?: string;
+        contextLength?: number;
+        temperature?: number;
+        topP?: number;
+        repeatPenalty?: number;
         useVectorRag?: boolean;
         autoApplyEdits?: boolean;
         autoRunTerminal?: boolean;
@@ -242,6 +413,10 @@ async function bootstrap() {
           ollamaUrl: ollamaUrl || 'http://127.0.0.1:11434',
           model: model || 'qwen3-coder',
           embeddingModel: embeddingModel || 'nomic-embed-text',
+          contextLength: Number(contextLength) || 16384,
+          temperature,
+          topP,
+          repeatPenalty,
           useVectorRag: useVectorRag !== false,
           autoApplyEdits: Boolean(autoApplyEdits),
           autoRunTerminal: Boolean(autoRunTerminal),
@@ -265,9 +440,14 @@ async function bootstrap() {
   // Sandboxed local preview server for active workspace files
   app.get('/api/preview/raw/*', (req, res) => {
     try {
+      const root = getWorkspaceRoot();
+      if (!root) {
+        res.status(404).send('Open a project folder to preview local HTML assets.');
+        return;
+      }
       const rawParam = (req.params as Record<string, string>)[0] || 'index.html';
       const relPath = rawParam || 'index.html';
-      const fullPath = resolveConfinedPath(relPath, getWorkspaceRoot());
+      const fullPath = resolveConfinedPath(relPath, root);
 
       if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
         res.status(404).send('Preview asset not found.');

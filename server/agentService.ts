@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
@@ -13,7 +14,6 @@ import type {
   VectorChunkHit,
 } from '../src/types/ide.js';
 import {
-  getWorkspaceInfo,
   getWorkspaceRoot,
   listAllCodeFilePaths,
   readFileSafe,
@@ -63,7 +63,7 @@ export function validateLocalOllamaUrl(rawUrl: string): string {
 
 export async function runTerminalCommand(
   command: string,
-  cwd: string = getWorkspaceRoot(),
+  cwd: string = getWorkspaceRoot() || os.homedir(),
   timeoutMs = 30000,
 ): Promise<{ stdout: string; stderr: string; exitCode: number | null; durationMs: number }> {
   const started = Date.now();
@@ -225,6 +225,67 @@ export async function checkOllamaStatus(rawUrl: string): Promise<OllamaStatus> {
   };
 }
 
+export function normalizeSampling(params?: {
+  temperature?: number;
+  topP?: number;
+  repeatPenalty?: number;
+}): { temperature: number; topP: number; repeatPenalty: number } {
+  const t = Number(params?.temperature);
+  const p = Number(params?.topP);
+  const r = Number(params?.repeatPenalty);
+  return {
+    temperature: Number.isFinite(t) ? Math.min(2, Math.max(0, t)) : 0.2,
+    topP: Number.isFinite(p) ? Math.min(1, Math.max(0.05, p)) : 0.9,
+    repeatPenalty: Number.isFinite(r) ? Math.min(2, Math.max(0.5, r)) : 1.1,
+  };
+}
+
+export async function warmupOllamaModel(
+  rawUrl: string,
+  model: string,
+  contextLength = 16384,
+  samplingInput?: { temperature?: number; topP?: number; repeatPenalty?: number },
+): Promise<{ ok: boolean; durationMs: number; model: string }> {
+  const started = Date.now();
+  const sampling = normalizeSampling(samplingInput);
+  const status = await checkOllamaStatus(rawUrl);
+  if (!status.connected) {
+    return { ok: false, durationMs: Date.now() - started, model };
+  }
+  const chosen =
+    model && status.models.some((m) => m.name === model)
+      ? model
+      : status.models[0]?.name || model;
+  if (!chosen) {
+    return { ok: false, durationMs: Date.now() - started, model };
+  }
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    const res = await fetch(`${status.baseUrl}/api/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: chosen,
+        prompt: '',
+        keep_alive: '15m',
+        stream: false,
+        options: {
+          num_ctx: Math.min(64000, Math.max(4096, contextLength)),
+          temperature: sampling.temperature,
+          top_p: sampling.topP,
+          repeat_penalty: sampling.repeatPenalty,
+        },
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    return { ok: res.ok, durationMs: Date.now() - started, model: chosen };
+  } catch {
+    return { ok: false, durationMs: Date.now() - started, model: chosen };
+  }
+}
+
 function buildProposedContentFromEdit(
   original: string,
   oldString: string,
@@ -263,9 +324,11 @@ async function runAnthropicSdkDirectFallback(
     prompt: string;
     ollamaUrl: string;
     model: string;
+    temperature: number;
+    topP: number;
     autoApplyEdits: boolean;
     autoRunTerminal: boolean;
-    workspaceRoot: string;
+    workspaceRoot: string | null;
     ragContext: string;
   },
   emit: (event: AgentSseEvent) => void,
@@ -277,10 +340,12 @@ async function runAnthropicSdkDirectFallback(
     apiKey: 'ollama',
   });
 
-  const fileList = listAllCodeFilePaths(params.workspaceRoot).slice(0, 60).join('\n');
+  const fileList = params.workspaceRoot
+    ? listAllCodeFilePaths(params.workspaceRoot).slice(0, 60).join('\n')
+    : '(No project folder opened yet)';
   const systemPrompt = [
     'You are ForgeCode Local, an offline coding assistant operating strictly inside the user project directory.',
-    `Workspace root: ${params.workspaceRoot}`,
+    `Workspace root: ${params.workspaceRoot || 'None opened yet'}`,
     'Project files:',
     fileList,
     params.ragContext ? `\nRelevant code context from LanceDB:\n${params.ragContext}` : '',
@@ -329,22 +394,45 @@ async function runAnthropicSdkDirectFallback(
   ];
 
   for (let turn = 0; turn < 5; turn += 1) {
-    const response = await client.messages.create({
+    const stream = client.messages.stream({
       model: params.model,
       max_tokens: 4096,
+      temperature: params.temperature,
+      top_p: params.topP,
       system: systemPrompt,
       tools,
       messages,
     });
 
+    let streamedText = false;
+    stream.on('text', (delta) => {
+      if (delta) {
+        streamedText = true;
+        emit({ type: 'text_delta', delta });
+      }
+    });
+
+    const response = await stream.finalMessage();
+
     const toolResults: Anthropic.ToolResultBlockParam[] = [];
     for (const block of response.content) {
       if (block.type === 'text' && block.text) {
-        emit({ type: 'text_delta', delta: block.text });
+        if (!streamedText) {
+          emit({ type: 'text_delta', delta: block.text });
+        }
       } else if (block.type === 'tool_use') {
         const traceId = crypto.randomUUID();
         const input = (block.input || {}) as Record<string, string>;
         if (block.name === 'read_file') {
+          if (!params.workspaceRoot) {
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: block.id,
+              content: 'No project folder is currently open. Ask the user to open a folder first.',
+              is_error: true,
+            });
+            continue;
+          }
           emit({
             type: 'tool_trace',
             trace: {
@@ -391,6 +479,15 @@ async function runAnthropicSdkDirectFallback(
             });
           }
         } else if (block.name === 'propose_file_edit') {
+          if (!params.workspaceRoot) {
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: block.id,
+              content: 'No project folder is currently open. Ask the user to open a folder first.',
+              is_error: true,
+            });
+            continue;
+          }
           const relPath = toRelWorkspacePath(input.path || '', params.workspaceRoot);
           let original = '';
           try {
@@ -433,6 +530,7 @@ async function runAnthropicSdkDirectFallback(
         } else if (block.name === 'run_terminal') {
           const cmd = input.command || '';
           const reason = input.reason || 'Execute workspace command';
+          const execCwd = params.workspaceRoot || os.homedir();
           if (params.autoRunTerminal) {
             emit({
               type: 'tool_trace',
@@ -443,7 +541,7 @@ async function runAnthropicSdkDirectFallback(
                 status: 'running',
               },
             });
-            const execRes = await runTerminalCommand(cmd, params.workspaceRoot);
+            const execRes = await runTerminalCommand(cmd, execCwd);
             emit({
               type: 'tool_trace',
               trace: {
@@ -512,138 +610,16 @@ async function runAnthropicSdkDirectFallback(
   }
 }
 
-async function runOfflineWorkspaceSandbox(
-  params: {
-    prompt: string;
-    activeFilePath?: string;
-    ragHits: VectorChunkHit[];
-    autoApplyEdits: boolean;
-  },
-  emit: (event: AgentSseEvent) => void,
-): Promise<void> {
-  emit({ type: 'mode', label: 'Offline Workspace Sandbox (Ollama Not Detected)' });
-
-  const workspace = getWorkspaceInfo();
-  const targetRel =
-    params.activeFilePath ||
-    params.ragHits[0]?.filePath ||
-    (workspace.hasHtmlPreview ? 'styles.css' : listAllCodeFilePaths()[0]);
-
-  if (targetRel) {
-    const traceId = crypto.randomUUID();
-    emit({
-      type: 'tool_trace',
-      trace: {
-        id: traceId,
-        toolName: 'Read',
-        inputSummary: targetRel,
-        status: 'completed',
-        outputSummary: 'Inspected local file',
-      },
-    });
-  }
-
-  const lower = params.prompt.toLowerCase();
-  const wantsEdit =
-    lower.includes('add') ||
-    lower.includes('update') ||
-    lower.includes('change') ||
-    lower.includes('edit') ||
-    lower.includes('refactor') ||
-    lower.includes('improve') ||
-    lower.includes('fix') ||
-    lower.includes('theme');
-
-  if (wantsEdit && targetRel) {
-    try {
-      const file = readFileSafe(targetRel);
-      let proposedContent = file.content;
-      let summary = `Refactor comment & clean enhancement in ${targetRel}`;
-
-      if (targetRel.endsWith('.css')) {
-        proposedContent = `${file.content.trimEnd()}\n\n.card:hover {\n  border-color: var(--accent);\n  transition: border-color 150ms ease;\n}\n`;
-        summary = 'Add interactive hover accent border on metric cards';
-      } else if (targetRel.endsWith('.js') || targetRel.endsWith('.ts')) {
-        proposedContent = `${file.content.trimEnd()}\n\n// Reviewed offline by ForgeCode Local sandbox\n`;
-        summary = `Annotate ${targetRel} with offline review check`;
-      } else if (targetRel.endsWith('.html')) {
-        proposedContent = file.content.replace(
-          '<h1>MetricPulse Budget Planner</h1>',
-          '<h1>MetricPulse Budget Planner — Offline Ready</h1>',
-        );
-        if (proposedContent === file.content) {
-          proposedContent = `${file.content}\n<!-- ForgeCode Local offline preview marker -->\n`;
-        }
-        summary = 'Update workspace heading in HTML entry';
-      } else {
-        proposedContent = `${file.content.trimEnd()}\n\n<!-- Reviewed in ForgeCode Local -->\n`;
-      }
-
-      if (proposedContent !== file.content) {
-        const status = params.autoApplyEdits ? 'applied' : 'pending';
-        if (params.autoApplyEdits) {
-          writeFileSafe(targetRel, proposedContent);
-        }
-        const editTraceId = crypto.randomUUID();
-        emit({
-          type: 'tool_trace',
-          trace: {
-            id: editTraceId,
-            toolName: 'Edit',
-            inputSummary: targetRel,
-            status: params.autoApplyEdits ? 'completed' : 'queued',
-            outputSummary: params.autoApplyEdits ? 'Applied to disk' : 'Ready in Diff Reviewer',
-          },
-        });
-        emit({
-          type: 'diff_proposal',
-          proposal: {
-            id: crypto.randomUUID(),
-            filePath: targetRel,
-            originalContent: file.content,
-            proposedContent,
-            summary,
-            status,
-            createdAt: Date.now(),
-          },
-        });
-      }
-    } catch {
-      // Ignore if target file cannot be read
-    }
-  }
-
-  const ragSummary =
-    params.ragHits.length > 0
-      ? `Retrieved ${params.ragHits.length} matching code chunks via embedded LanceDB (${params.ragHits
-          .map((h) => `${h.filePath}:${h.startLine}-${h.endLine}`)
-          .join(', ')}).`
-      : 'No LanceDB hits matched yet — click Index Workspace in the sidebar to embed your files.';
-
-  const lines = [
-    `Local Ollama was not reachable at the configured endpoint, so **ForgeCode Local** ran in **Offline Workspace Sandbox** mode against \`${workspace.name}\`.`,
-    '',
-    ragSummary,
-    '',
-    'To run live inference with the official **Claude Agent SDK** on your Windows machine:',
-    '1. Start Ollama with a 64k context window: `OLLAMA_CONTEXT_LENGTH=64000 ollama serve`',
-    '2. Pull a tool-capable coding model & embedding model: `ollama pull qwen3-coder` and `ollama pull nomic-embed-text`',
-    '3. Click **Reconnect Ollama** in the top settings panel.',
-  ];
-
-  const fullText = lines.join('\n');
-  for (const chunk of fullText.match(/.{1,48}/gs) || [fullText]) {
-    emit({ type: 'text_delta', delta: chunk });
-    await new Promise((r) => setTimeout(r, 12));
-  }
-}
-
 export async function streamAgentTurn(
   params: {
     prompt: string;
     ollamaUrl: string;
     model: string;
     embeddingModel: string;
+    contextLength?: number;
+    temperature?: number;
+    topP?: number;
+    repeatPenalty?: number;
     useVectorRag: boolean;
     autoApplyEdits: boolean;
     autoRunTerminal: boolean;
@@ -654,17 +630,26 @@ export async function streamAgentTurn(
 ): Promise<void> {
   const workspaceRoot = getWorkspaceRoot();
   const cleanUrl = validateLocalOllamaUrl(params.ollamaUrl);
+  const ctxLen = Math.min(64000, Math.max(4096, Number(params.contextLength) || 16384));
+  const sampling = normalizeSampling({
+    temperature: params.temperature,
+    topP: params.topP,
+    repeatPenalty: params.repeatPenalty,
+  });
 
   let ragHits: VectorChunkHit[] = [];
   let ragContext = '';
-  if (params.useVectorRag) {
+  if (params.useVectorRag && workspaceRoot) {
     try {
-      const rag = await queryLanceDB(params.prompt, cleanUrl, params.embeddingModel, 4);
+      const rag = await queryLanceDB(params.prompt, cleanUrl, params.embeddingModel, 3);
       ragHits = rag.hits;
       if (ragHits.length > 0) {
         emit({ type: 'rag_hits', hits: ragHits });
         ragContext = ragHits
-          .map((h) => `--- ${h.filePath}:${h.startLine}-${h.endLine} (score ${h.score}) ---\n${h.content}`)
+          .map(
+            (h) =>
+              `--- ${h.filePath}:${h.startLine}-${h.endLine} (score ${h.score}) ---\n${h.content.slice(0, 1200)}`,
+          )
           .join('\n\n');
       }
     } catch {
@@ -674,15 +659,10 @@ export async function streamAgentTurn(
 
   const ollamaStatus = await checkOllamaStatus(cleanUrl);
   if (!ollamaStatus.connected) {
-    await runOfflineWorkspaceSandbox(
-      {
-        prompt: params.prompt,
-        activeFilePath: params.activeFilePath,
-        ragHits,
-        autoApplyEdits: params.autoApplyEdits,
-      },
-      emit,
-    );
+    emit({
+      type: 'error',
+      message: `Ollama daemon not reachable at ${cleanUrl}. Ensure Ollama is running on your PC (e.g. ollama serve) and click Refresh in the Agent panel.`,
+    });
     emit({ type: 'done' });
     return;
   }
@@ -712,7 +692,7 @@ export async function streamAgentTurn(
     const sdkQuery = query({
       prompt: augmentedPrompt,
       options: {
-        cwd: workspaceRoot,
+        cwd: workspaceRoot || os.homedir(),
         model: chosenModel,
         maxTurns: 6,
         abortController,
@@ -724,7 +704,10 @@ export async function streamAgentTurn(
           ANTHROPIC_BASE_URL: effectiveOllamaUrl,
           ANTHROPIC_AUTH_TOKEN: 'ollama',
           ANTHROPIC_API_KEY: '',
-          OLLAMA_CONTEXT_LENGTH: '64000',
+          OLLAMA_CONTEXT_LENGTH: String(ctxLen),
+          OLLAMA_TEMPERATURE: String(sampling.temperature),
+          OLLAMA_TOP_P: String(sampling.topP),
+          OLLAMA_REPEAT_PENALTY: String(sampling.repeatPenalty),
         },
         canUseTool: async (toolName, input) => {
           const traceId = crypto.randomUUID();
@@ -768,6 +751,13 @@ export async function streamAgentTurn(
             return {
               behavior: 'deny',
               message: `Terminal command "${cmd}" was queued in ForgeCode PC Terminal for user approval.`,
+            };
+          }
+
+          if (!workspaceRoot) {
+            return {
+              behavior: 'deny',
+              message: 'No project folder is currently open. Open a local folder first.',
             };
           }
 
@@ -848,21 +838,26 @@ export async function streamAgentTurn(
       },
     });
 
+    let streamedForTurn = false;
     for await (const msg of sdkQuery) {
       if (msg.type === 'stream_event') {
         const ev = msg.event as { type?: string; delta?: { type?: string; text?: string } };
         if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && ev.delta.text) {
+          streamedForTurn = true;
           emit({ type: 'text_delta', delta: ev.delta.text });
         }
       } else if (msg.type === 'assistant') {
-        const content = msg.message?.content;
-        if (Array.isArray(content)) {
-          for (const block of content) {
-            if (block.type === 'text' && block.text) {
-              emit({ type: 'text_delta', delta: block.text });
+        if (!streamedForTurn) {
+          const content = msg.message?.content;
+          if (Array.isArray(content)) {
+            for (const block of content) {
+              if (block.type === 'text' && block.text) {
+                emit({ type: 'text_delta', delta: block.text });
+              }
             }
           }
         }
+        streamedForTurn = false;
       }
     }
 
@@ -874,6 +869,8 @@ export async function streamAgentTurn(
           prompt: params.prompt,
           ollamaUrl: effectiveOllamaUrl,
           model: chosenModel,
+          temperature: sampling.temperature,
+          topP: sampling.topP,
           autoApplyEdits: params.autoApplyEdits,
           autoRunTerminal: params.autoRunTerminal,
           workspaceRoot,

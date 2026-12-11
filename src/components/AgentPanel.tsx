@@ -1,19 +1,22 @@
-import { useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
   Bot,
   ChevronDown,
   ChevronUp,
   Database,
   FileDiff,
   RefreshCw,
+  RotateCcw,
   Send,
   Settings2,
   ShieldCheck,
   Square,
   Terminal,
   Wrench,
+  Zap,
 } from 'lucide-react';
-import type { AgentMessage, OllamaStatus } from '../types/ide';
+import type { AgentMessage, OllamaSamplingConfig, OllamaStatus } from '../types/ide';
 
 interface AgentPanelProps {
   ollamaUrl: string;
@@ -23,6 +26,14 @@ interface AgentPanelProps {
   onChangeModel: (model: string) => void;
   embeddingModel: string;
   onChangeEmbeddingModel: (model: string) => void;
+  contextLength: number;
+  onChangeContextLength: (ctx: number) => void;
+  sampling: OllamaSamplingConfig;
+  onChangeSampling: (next: OllamaSamplingConfig) => void;
+  onResetSampling: () => void;
+  isWarmingModel: boolean;
+  warmedModel: string | null;
+  onWarmupModel: () => void;
   useVectorRag: boolean;
   onToggleVectorRag: () => void;
   autoApplyEdits: boolean;
@@ -42,10 +53,140 @@ interface AgentPanelProps {
 }
 
 const STARTER_PROMPTS = [
-  'Add hover accent borders to cards in styles.css',
-  'Explain how monthly runway is calculated in this workspace',
-  'Suggest improvements for accessibility and contrast',
+  'Summarize the structure and entry points of the opened workspace',
+  'Inspect active code files and suggest reliability or performance fixes',
+  'Run project tests or git status in the local PC terminal',
 ];
+
+interface AgentMessageCardProps {
+  msg: AgentMessage;
+  isActiveStream: boolean;
+  elapsedMs: number;
+  onOpenDiffView: () => void;
+  onOpenTerminalView: () => void;
+}
+
+const AgentMessageCard = memo(function AgentMessageCard({
+  msg,
+  isActiveStream,
+  elapsedMs,
+  onOpenDiffView,
+  onOpenTerminalView,
+}: AgentMessageCardProps) {
+  const estTokensPerSec =
+    msg.role === 'assistant' &&
+    typeof msg.streamChars === 'number' &&
+    msg.streamChars > 0 &&
+    typeof msg.streamDurationMs === 'number' &&
+    msg.streamDurationMs > 50
+      ? Math.max(1, Math.round((msg.streamChars / 4) / (msg.streamDurationMs / 1000)))
+      : null;
+
+  return (
+    <div className={`space-y-2 ${msg.role === 'user' ? 'pl-6' : ''}`}>
+      <div
+        className={`rounded-lg p-3 text-xs leading-relaxed border ${
+          msg.role === 'user'
+            ? 'bg-[var(--fc-elevated)] border-[var(--fc-border)] text-[var(--fc-text)]'
+            : 'bg-[var(--fc-canvas)] border-[var(--fc-border)] text-[var(--fc-text)]'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2 mb-1.5 text-[11px] text-[var(--fc-muted)]">
+          <span className="font-medium text-[var(--fc-text)] shrink-0">
+            {msg.role === 'user' ? 'You' : 'ForgeCode Agent'}
+          </span>
+          <span className="truncate font-mono tabular-nums">
+            {[
+              msg.modeLabel,
+              typeof msg.ttftMs === 'number'
+                ? `${(msg.ttftMs / 1000).toFixed(2)}s first token`
+                : null,
+              estTokensPerSec !== null ? `${estTokensPerSec} tok/s` : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </span>
+        </div>
+
+        {msg.ragHits && msg.ragHits.length > 0 && (
+          <div className="mb-2 p-2 rounded bg-[var(--fc-surface)] border border-[var(--fc-border)] text-[11px] space-y-1">
+            <div className="flex items-center gap-1.5 text-[var(--fc-accent)] font-medium">
+              <Database className="w-3 h-3" />
+              <span>LanceDB Context ({msg.ragHits.length} chunks)</span>
+            </div>
+            <div className="font-mono text-[var(--fc-muted)] truncate">
+              {msg.ragHits.map((h) => `${h.filePath}:${h.startLine}`).join(' · ')}
+            </div>
+          </div>
+        )}
+
+        {msg.toolTraces && msg.toolTraces.length > 0 && (
+          <div className="mb-2 space-y-1">
+            {msg.toolTraces.map((trace) => (
+              <div
+                key={trace.id}
+                className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[var(--fc-surface)] border border-[var(--fc-border)] font-mono text-[11px]"
+              >
+                <span className="flex items-center gap-1.5 text-[var(--fc-text)] truncate">
+                  <Wrench className="w-3 h-3 text-[var(--fc-accent)] shrink-0" />
+                  {trace.toolName} {trace.inputSummary}
+                </span>
+                <span className="text-[var(--fc-muted)] shrink-0">
+                  {trace.outputSummary || trace.status}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="whitespace-pre-wrap break-words font-sans">
+          {msg.content ? (
+            <>
+              {msg.content}
+              {isActiveStream && (
+                <span
+                  aria-hidden="true"
+                  className="inline-block w-1.5 h-3.5 align-middle ml-0.5 bg-[var(--fc-accent)]"
+                />
+              )}
+            </>
+          ) : isActiveStream ? (
+            <span className="text-[var(--fc-muted)] font-mono tabular-nums">
+              Waiting for first token... {(elapsedMs / 1000).toFixed(1)}s
+            </span>
+          ) : (
+            ''
+          )}
+        </div>
+
+        {(msg.proposedDiffIds?.length || msg.proposedTerminalIds?.length) ? (
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            {msg.proposedDiffIds && msg.proposedDiffIds.length > 0 && (
+              <button
+                type="button"
+                onClick={onOpenDiffView}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] whitespace-nowrap"
+              >
+                <FileDiff className="w-3.5 h-3.5" />
+                Inspect Proposed Diff ({msg.proposedDiffIds.length})
+              </button>
+            )}
+            {msg.proposedTerminalIds && msg.proposedTerminalIds.length > 0 && (
+              <button
+                type="button"
+                onClick={onOpenTerminalView}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border border-[var(--fc-accent)] text-[var(--fc-accent)] hover:bg-[var(--fc-elevated)] transition-colors whitespace-nowrap"
+              >
+                <Terminal className="w-3.5 h-3.5" />
+                Inspect in PC Terminal ({msg.proposedTerminalIds.length})
+              </button>
+            )}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+});
 
 export function AgentPanel({
   ollamaUrl,
@@ -55,6 +196,14 @@ export function AgentPanel({
   onChangeModel,
   embeddingModel,
   onChangeEmbeddingModel,
+  contextLength,
+  onChangeContextLength,
+  sampling,
+  onChangeSampling,
+  onResetSampling,
+  isWarmingModel,
+  warmedModel,
+  onWarmupModel,
   useVectorRag,
   onToggleVectorRag,
   autoApplyEdits,
@@ -74,13 +223,56 @@ export function AgentPanel({
 }: AgentPanelProps) {
   const [promptInput, setPromptInput] = useState('');
   const [showConfig, setShowConfig] = useState(false);
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const [isScrolledUp, setIsScrolledUp] = useState(false);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const userScrolledUpRef = useRef(false);
+
+  useEffect(() => {
+    if (!isStreaming) {
+      setElapsedMs(0);
+      return;
+    }
+    const start = Date.now();
+    const timer = setInterval(() => {
+      setElapsedMs(Date.now() - start);
+    }, 100);
+    return () => clearInterval(timer);
+  }, [isStreaming]);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el || userScrolledUpRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [messages, isStreaming]);
+
+  const handleScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const awayFromBottom = distanceFromBottom > 80;
+    userScrolledUpRef.current = awayFromBottom;
+    setIsScrolledUp((prev) => (prev === awayFromBottom ? prev : awayFromBottom));
+  };
+
+  const jumpToBottom = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    userScrolledUpRef.current = false;
+    setIsScrolledUp(false);
+    el.scrollTop = el.scrollHeight;
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!promptInput.trim() || isStreaming) return;
+    userScrolledUpRef.current = false;
+    setIsScrolledUp(false);
     onSendPrompt(promptInput.trim());
     setPromptInput('');
   };
+
+  const lastMessageId = messages.length > 0 ? messages[messages.length - 1].id : null;
 
   return (
     <aside className="w-[400px] shrink-0 border-l border-[var(--fc-border)] bg-[var(--fc-surface)] flex flex-col min-h-0">
@@ -95,8 +287,14 @@ export function AgentPanel({
               </p>
               <p className="text-[11px] text-[var(--fc-muted)] truncate">
                 {ollamaStatus.connected
-                  ? `Ollama Connected · ${selectedModel}`
-                  : 'Offline Sandbox · Ollama Disconnected'}
+                  ? `Ollama Connected · ${selectedModel}${
+                      isWarmingModel
+                        ? ' · Loading VRAM'
+                        : warmedModel === selectedModel
+                          ? ' · Warm'
+                          : ''
+                    }`
+                  : 'Ollama Disconnected · Local Server Offline'}
               </p>
             </div>
           </div>
@@ -113,10 +311,11 @@ export function AgentPanel({
             <button
               type="button"
               onClick={() => setShowConfig((v) => !v)}
-              title="Ollama & SDK configuration"
-              className="inline-flex items-center gap-1 px-2 py-1.5 text-xs rounded border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] transition-colors"
+              title="Model & sampling settings"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] transition-colors whitespace-nowrap shrink-0"
             >
               <Settings2 className="w-3.5 h-3.5" />
+              <span>Model &amp; Sampling</span>
               {showConfig ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
             </button>
           </div>
@@ -173,13 +372,136 @@ export function AgentPanel({
               </div>
             </div>
 
-            <div className="pt-1 border-t border-[var(--fc-border)] text-[11px] text-[var(--fc-muted)] space-y-1">
+            <div className="grid grid-cols-2 gap-2 items-end">
+              <div className="space-y-1">
+                <label className="block text-[11px] text-[var(--fc-muted)]">
+                  Speed / Context Window
+                </label>
+                <select
+                  value={contextLength}
+                  onChange={(e) => onChangeContextLength(Number(e.target.value))}
+                  className="w-full px-2 py-1.5 rounded bg-[var(--fc-surface)] border border-[var(--fc-border)] font-mono text-xs text-[var(--fc-text)]"
+                >
+                  <option value={8192}>8k · Fastest</option>
+                  <option value={16384}>16k · Balanced</option>
+                  <option value={32768}>32k · Deep</option>
+                  <option value={64000}>64k · Max</option>
+                </select>
+              </div>
+
+              <button
+                type="button"
+                onClick={onWarmupModel}
+                disabled={!ollamaStatus.connected || isWarmingModel}
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded border border-[var(--fc-border)] bg-[var(--fc-surface)] hover:border-[var(--fc-accent)] text-xs font-medium text-[var(--fc-text)] disabled:opacity-45 transition-colors whitespace-nowrap"
+              >
+                <Zap className="w-3.5 h-3.5 text-[var(--fc-accent)]" />
+                {isWarmingModel ? 'Loading VRAM...' : 'Preload Model'}
+              </button>
+            </div>
+
+            {/* Ollama Sampling Controls */}
+            <div className="pt-2 border-t border-[var(--fc-border)] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-[var(--fc-text)]">
+                  Sampling Parameters
+                </span>
+                <button
+                  type="button"
+                  onClick={onResetSampling}
+                  className="inline-flex items-center gap-1 text-[11px] text-[var(--fc-muted)] hover:text-[var(--fc-text)] transition-colors whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Reset
+                </button>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <label htmlFor="fc-temp-slider" className="text-[var(--fc-muted)]">
+                    Temperature
+                  </label>
+                  <span className="font-mono tabular-nums text-[var(--fc-text)]">
+                    {sampling.temperature.toFixed(2)}
+                  </span>
+                </div>
+                <input
+                  id="fc-temp-slider"
+                  type="range"
+                  min={0}
+                  max={1.5}
+                  step={0.05}
+                  value={sampling.temperature}
+                  onChange={(e) =>
+                    onChangeSampling({
+                      ...sampling,
+                      temperature: Number(e.target.value),
+                    })
+                  }
+                  className="w-full h-1.5 accent-[var(--fc-accent)] cursor-pointer"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <label htmlFor="fc-topp-slider" className="text-[var(--fc-muted)]">
+                    Top P
+                  </label>
+                  <span className="font-mono tabular-nums text-[var(--fc-text)]">
+                    {sampling.topP.toFixed(2)}
+                  </span>
+                </div>
+                <input
+                  id="fc-topp-slider"
+                  type="range"
+                  min={0.1}
+                  max={1.0}
+                  step={0.05}
+                  value={sampling.topP}
+                  onChange={(e) =>
+                    onChangeSampling({
+                      ...sampling,
+                      topP: Number(e.target.value),
+                    })
+                  }
+                  className="w-full h-1.5 accent-[var(--fc-accent)] cursor-pointer"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <label htmlFor="fc-repeat-slider" className="text-[var(--fc-muted)]">
+                    Repeat Penalty
+                  </label>
+                  <span className="font-mono tabular-nums text-[var(--fc-text)]">
+                    {sampling.repeatPenalty.toFixed(2)}
+                  </span>
+                </div>
+                <input
+                  id="fc-repeat-slider"
+                  type="range"
+                  min={0.8}
+                  max={1.5}
+                  step={0.05}
+                  value={sampling.repeatPenalty}
+                  onChange={(e) =>
+                    onChangeSampling({
+                      ...sampling,
+                      repeatPenalty: Number(e.target.value),
+                    })
+                  }
+                  className="w-full h-1.5 accent-[var(--fc-accent)] cursor-pointer"
+                />
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-[var(--fc-border)] text-[11px] text-[var(--fc-muted)] space-y-1">
               <p className="flex items-center gap-1.5 text-[var(--fc-text)] font-medium">
                 <ShieldCheck className="w-3.5 h-3.5 text-[var(--fc-accent)]" />
-                Windows Local Launch Command
+                Windows Persistent 64k Context
               </p>
               <code className="block p-1.5 rounded bg-[var(--fc-surface)] font-mono text-[11px] text-[var(--fc-muted)] break-all">
-                OLLAMA_CONTEXT_LENGTH=64000 ollama serve
+                setx OLLAMA_CONTEXT_LENGTH 64000
               </code>
             </div>
           </div>
@@ -249,116 +571,63 @@ export function AgentPanel({
       </div>
 
       {/* Conversation Thread */}
-      <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
-        {messages.length === 0 ? (
-          <div className="space-y-4 py-4">
-            <div className="p-3.5 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-canvas)] space-y-1.5">
-              <p className="text-xs font-semibold text-[var(--fc-text)]">
-                Private Offline Coding Agent
-              </p>
-              <p className="text-xs text-[var(--fc-muted)] leading-relaxed">
-                Routes the official Claude Agent SDK directly to your local Ollama server with LanceDB code retrieval and diff approval gates.
-              </p>
-            </div>
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleScroll}
+          className="flex-1 overflow-y-auto p-3.5 space-y-4"
+        >
+          {messages.length === 0 ? (
+            <div className="space-y-4 py-4">
+              <div className="p-3.5 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-canvas)] space-y-1.5">
+                <p className="text-xs font-semibold text-[var(--fc-text)]">
+                  Private Offline Coding Agent
+                </p>
+                <p className="text-xs text-[var(--fc-muted)] leading-relaxed">
+                  Routes the official Claude Agent SDK directly to your local Ollama server with LanceDB code retrieval and diff approval gates.
+                </p>
+              </div>
 
-            <div className="space-y-1.5">
-              <p className="text-[11px] font-medium text-[var(--fc-muted)]">Try a workspace task</p>
-              {STARTER_PROMPTS.map((starter) => (
-                <button
-                  key={starter}
-                  type="button"
-                  onClick={() => onSendPrompt(starter)}
-                  className="w-full text-left px-3 py-2 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-canvas)] hover:border-[var(--fc-accent)] text-xs text-[var(--fc-text)] transition-colors"
-                >
-                  {starter}
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          messages.map((msg) => (
-            <div
-              key={msg.id}
-              className={`space-y-2 ${
-                msg.role === 'user' ? 'pl-6' : ''
-              }`}
-            >
-              <div
-                className={`rounded-lg p-3 text-xs leading-relaxed border ${
-                  msg.role === 'user'
-                    ? 'bg-[var(--fc-elevated)] border-[var(--fc-border)] text-[var(--fc-text)]'
-                    : 'bg-[var(--fc-canvas)] border-[var(--fc-border)] text-[var(--fc-text)]'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2 mb-1.5 text-[11px] text-[var(--fc-muted)]">
-                  <span className="font-medium text-[var(--fc-text)]">
-                    {msg.role === 'user' ? 'You' : 'ForgeCode Agent'}
-                  </span>
-                  {msg.modeLabel && <span className="truncate">{msg.modeLabel}</span>}
-                </div>
-
-                {msg.ragHits && msg.ragHits.length > 0 && (
-                  <div className="mb-2 p-2 rounded bg-[var(--fc-surface)] border border-[var(--fc-border)] text-[11px] space-y-1">
-                    <div className="flex items-center gap-1.5 text-[var(--fc-accent)] font-medium">
-                      <Database className="w-3 h-3" />
-                      <span>LanceDB Context ({msg.ragHits.length} chunks)</span>
-                    </div>
-                    <div className="font-mono text-[var(--fc-muted)] truncate">
-                      {msg.ragHits.map((h) => `${h.filePath}:${h.startLine}`).join(' · ')}
-                    </div>
-                  </div>
-                )}
-
-                {msg.toolTraces && msg.toolTraces.length > 0 && (
-                  <div className="mb-2 space-y-1">
-                    {msg.toolTraces.map((trace) => (
-                      <div
-                        key={trace.id}
-                        className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[var(--fc-surface)] border border-[var(--fc-border)] font-mono text-[11px]"
-                      >
-                        <span className="flex items-center gap-1.5 text-[var(--fc-text)] truncate">
-                          <Wrench className="w-3 h-3 text-[var(--fc-accent)] shrink-0" />
-                          {trace.toolName} {trace.inputSummary}
-                        </span>
-                        <span className="text-[var(--fc-muted)] shrink-0">
-                          {trace.outputSummary || trace.status}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="whitespace-pre-wrap break-words font-sans">
-                  {msg.content || (isStreaming ? 'Thinking...' : '')}
-                </div>
-
-                {(msg.proposedDiffIds?.length || msg.proposedTerminalIds?.length) ? (
-                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                    {msg.proposedDiffIds && msg.proposedDiffIds.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={onOpenDiffView}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)]"
-                      >
-                        <FileDiff className="w-3.5 h-3.5" />
-                        Inspect Proposed Diff ({msg.proposedDiffIds.length})
-                      </button>
-                    )}
-                    {msg.proposedTerminalIds && msg.proposedTerminalIds.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={onOpenTerminalView}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border border-[var(--fc-accent)] text-[var(--fc-accent)] hover:bg-[var(--fc-elevated)] transition-colors"
-                      >
-                        <Terminal className="w-3.5 h-3.5" />
-                        Inspect in PC Terminal ({msg.proposedTerminalIds.length})
-                      </button>
-                    )}
-                  </div>
-                ) : null}
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium text-[var(--fc-muted)]">Try a workspace task</p>
+                {STARTER_PROMPTS.map((starter) => (
+                  <button
+                    key={starter}
+                    type="button"
+                    onClick={() => onSendPrompt(starter)}
+                    className="w-full text-left px-3 py-2 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-canvas)] hover:border-[var(--fc-accent)] text-xs text-[var(--fc-text)] transition-colors"
+                  >
+                    {starter}
+                  </button>
+                ))}
               </div>
             </div>
-          ))
+          ) : (
+            messages.map((msg) => {
+              const isActive = isStreaming && msg.id === lastMessageId;
+              return (
+                <AgentMessageCard
+                  key={msg.id}
+                  msg={msg}
+                  isActiveStream={isActive}
+                  elapsedMs={isActive ? elapsedMs : 0}
+                  onOpenDiffView={onOpenDiffView}
+                  onOpenTerminalView={onOpenTerminalView}
+                />
+              );
+            })
+          )}
+        </div>
+
+        {isStreaming && isScrolledUp && (
+          <button
+            type="button"
+            onClick={jumpToBottom}
+            className="absolute bottom-3 right-4 inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded border border-[var(--fc-border)] bg-[var(--fc-elevated)] text-[var(--fc-text)] shadow-md hover:border-[var(--fc-accent)] transition-colors whitespace-nowrap"
+          >
+            <ArrowDown className="w-3 h-3 text-[var(--fc-accent)]" />
+            Jump to latest
+          </button>
         )}
       </div>
 

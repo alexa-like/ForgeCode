@@ -136,6 +136,17 @@ function getDbDirectory(workspaceRoot: string): string {
 
 export function getVectorStats(embeddingModel = 'nomic-embed-text'): VectorIndexStats {
   const root = getWorkspaceRoot();
+  if (!root) {
+    return {
+      indexed: false,
+      fileCount: 0,
+      chunkCount: 0,
+      embeddingModel,
+      embeddingMode: 'local-lexical',
+      lastIndexedAt: null,
+      dbPath: '.forgecode/lancedb',
+    };
+  }
   const cached = indexMetadataByWorkspace.get(root);
   if (cached) {
     return cached;
@@ -157,6 +168,9 @@ export async function indexWorkspaceToLanceDB(
   embeddingModel = 'nomic-embed-text',
 ): Promise<VectorIndexStats> {
   const root = getWorkspaceRoot();
+  if (!root) {
+    throw new Error('Open a local project folder first before indexing with LanceDB.');
+  }
   const dbPath = getDbDirectory(root);
   fs.mkdirSync(dbPath, { recursive: true });
 
@@ -235,6 +249,9 @@ export async function queryLanceDB(
   limit = 6,
 ): Promise<{ hits: VectorChunkHit[]; stats: VectorIndexStats }> {
   const root = getWorkspaceRoot();
+  if (!root) {
+    return { hits: [], stats: getVectorStats(embeddingModel) };
+  }
   const dbPath = getDbDirectory(root);
   let stats = getVectorStats(embeddingModel);
 

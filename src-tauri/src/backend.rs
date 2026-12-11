@@ -48,7 +48,7 @@ pub struct FileNode {
 pub struct WorkspaceInfo {
     pub root_path: String,
     pub name: String,
-    pub is_sample_workspace: bool,
+    pub has_workspace: bool,
     pub file_count: usize,
     pub has_html_preview: bool,
     pub preview_entry: Option<String>,
@@ -96,8 +96,56 @@ struct PersistedVectorStore {
 }
 
 pub struct AppBackendState {
-    pub workspace_root: Mutex<PathBuf>,
-    pub sample_root: PathBuf,
+    pub workspace_root: Mutex<Option<PathBuf>>,
+}
+
+#[derive(Clone, Copy)]
+struct SamplingParams {
+    temperature: f64,
+    top_p: f64,
+    repeat_penalty: f64,
+}
+
+fn parse_sampling_params(body: &Value) -> SamplingParams {
+    let temperature = body
+        .get("temperature")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.2)
+        .clamp(0.0, 2.0);
+    let top_p = body
+        .get("topP")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.9)
+        .clamp(0.05, 1.0);
+    let repeat_penalty = body
+        .get("repeatPenalty")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.1)
+        .clamp(0.5, 2.0);
+    SamplingParams {
+        temperature,
+        top_p,
+        repeat_penalty,
+    }
+}
+
+fn default_fallback_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("USERPROFILE") {
+        let pb = PathBuf::from(p);
+        if pb.is_dir() {
+            return pb;
+        }
+    }
+    if let Ok(p) = std::env::var("HOME") {
+        let pb = PathBuf::from(p);
+        if pb.is_dir() {
+            return pb;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
 }
 
 struct SseStreamReader {
@@ -117,148 +165,6 @@ impl Read for SseStreamReader {
         }
         self.current_buffer.read(buf)
     }
-}
-
-pub fn seed_sample_workspace(sample_dir: &Path) {
-    let _ = fs::create_dir_all(sample_dir);
-    let index_path = sample_dir.join("index.html");
-    if index_path.exists() {
-        return;
-    }
-
-    let _ = fs::write(
-        sample_dir.join("index.html"),
-        r#"<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>MetricPulse — Local Telemetry Sandbox</title>
-    <link rel="stylesheet" href="./styles.css" />
-  </head>
-  <body>
-    <main class="shell">
-      <header class="topbar">
-        <div>
-          <p class="kicker">Local Sample Workspace</p>
-          <h1>MetricPulse Budget Planner</h1>
-        </div>
-        <button id="recalc-btn" type="button">Recalculate Runway</button>
-      </header>
-      <section class="grid" aria-label="Key metrics">
-        <article class="card">
-          <span class="label">Monthly Burn</span>
-          <strong id="burn-value">$4,850</strong>
-        </article>
-        <article class="card">
-          <span class="label">Reserve Balance</span>
-          <strong id="reserve-value">$58,200</strong>
-        </article>
-        <article class="card">
-          <span class="label">Estimated Runway</span>
-          <strong id="runway-value">12.0 mo</strong>
-        </article>
-      </section>
-      <section class="panel">
-        <h2>Allocation Breakdown</h2>
-        <div id="allocation-list" class="allocation-list"></div>
-      </section>
-    </main>
-    <script type="module" src="./app.js"></script>
-  </body>
-</html>
-"#,
-    );
-
-    let _ = fs::write(
-        sample_dir.join("styles.css"),
-        r#":root {
-  --bg: #0f172a;
-  --card: #1e293b;
-  --border: #334155;
-  --text: #f8fafc;
-  --muted: #94a3b8;
-  --accent: #f59e0b;
-}
-* { box-sizing: border-box; margin: 0; padding: 0; }
-body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 32px; line-height: 1.5; }
-.shell { max-width: 820px; margin: 0 auto; display: grid; gap: 24px; }
-.topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
-.kicker { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-h1 { font-size: 24px; font-weight: 600; }
-button { background: var(--accent); color: #0f172a; border: none; border-radius: 8px; padding: 10px 16px; font-weight: 600; cursor: pointer; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; }
-.card, .panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
-.label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
-.card strong { font-size: 22px; font-variant-numeric: tabular-nums; }
-.panel h2 { font-size: 16px; margin-bottom: 14px; }
-.allocation-list { display: grid; gap: 10px; }
-.row { display: flex; justify-content: space-between; padding: 10px 12px; background: rgba(15, 23, 42, 0.55); border-radius: 8px; font-size: 14px; }
-"#,
-    );
-
-    let _ = fs::write(
-        sample_dir.join("calculator.js"),
-        r#"export function calculateRunwayMonths(reserve, monthlyBurn) {
-  if (monthlyBurn <= 0) {
-    return 0;
-  }
-  return Math.max(0, reserve / monthlyBurn);
-}
-
-export function formatCurrency(value) {
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-    maximumFractionDigits: 0,
-  }).format(value);
-}
-"#,
-    );
-
-    let _ = fs::write(
-        sample_dir.join("app.js"),
-        r#"import { calculateRunwayMonths, formatCurrency } from "./calculator.js";
-
-const expenses = [
-  { name: "Local Workstation & Hardware", amount: 1400 },
-  { name: "Domain & DNS Registry", amount: 150 },
-  { name: "Contractor Stipend", amount: 2300 },
-  { name: "Testing & QA Buffer", amount: 1000 },
-];
-
-let reserveBalance = 58200;
-
-function renderDashboard() {
-  const totalBurn = expenses.reduce((sum, item) => sum + item.amount, 0);
-  const runway = calculateRunwayMonths(reserveBalance, totalBurn);
-  document.getElementById("burn-value").textContent = formatCurrency(totalBurn);
-  document.getElementById("reserve-value").textContent = formatCurrency(reserveBalance);
-  document.getElementById("runway-value").textContent = `${runway.toFixed(1)} mo`;
-  const list = document.getElementById("allocation-list");
-  list.innerHTML = "";
-  for (const item of expenses) {
-    const row = document.createElement("div");
-    row.className = "row";
-    const nameSpan = document.createElement("span");
-    nameSpan.textContent = item.name;
-    const amountSpan = document.createElement("strong");
-    amountSpan.textContent = formatCurrency(item.amount);
-    row.appendChild(nameSpan);
-    row.appendChild(amountSpan);
-    list.appendChild(row);
-  }
-}
-
-document.getElementById("recalc-btn")?.addEventListener("click", () => {
-  reserveBalance += 4850;
-  console.log("Recalculated reserve balance:", reserveBalance);
-  renderDashboard();
-});
-
-renderDashboard();
-"#,
-    );
 }
 
 fn is_ignored_dir(name: &str) -> bool {
@@ -380,7 +286,21 @@ fn list_code_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
 }
 
 fn build_workspace_info(state: &AppBackendState) -> (WorkspaceInfo, Vec<FileNode>) {
-    let root = state.workspace_root.lock().unwrap().clone();
+    let maybe_root = state.workspace_root.lock().unwrap().clone();
+    let Some(root) = maybe_root else {
+        return (
+            WorkspaceInfo {
+                root_path: String::new(),
+                name: "No Project Open".to_string(),
+                has_workspace: false,
+                file_count: 0,
+                has_html_preview: false,
+                preview_entry: None,
+            },
+            Vec::new(),
+        );
+    };
+
     let mut count = 0;
     let tree = walk_dir(&root, &root, &mut count);
     let mut preview_entry = None;
@@ -399,7 +319,7 @@ fn build_workspace_info(state: &AppBackendState) -> (WorkspaceInfo, Vec<FileNode
     let info = WorkspaceInfo {
         root_path: root.to_string_lossy().to_string(),
         name,
-        is_sample_workspace: root == state.sample_root,
+        has_workspace: true,
         file_count: count,
         has_html_preview: preview_entry.is_some(),
         preview_entry,
@@ -892,15 +812,78 @@ fn check_ollama_status(raw_url: &str) -> Value {
     })
 }
 
+fn warmup_ollama_model(
+    raw_url: &str,
+    model: &str,
+    context_len: usize,
+    sampling: SamplingParams,
+) -> Value {
+    let started = Instant::now();
+    let status = check_ollama_status(raw_url);
+    if !status.get("connected").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return json!({
+            "ok": false,
+            "durationMs": started.elapsed().as_millis() as u64,
+            "model": model
+        });
+    }
+    let effective_url = status
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or(raw_url);
+    let chosen = status
+        .get("models")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            if arr.iter().any(|m| m.get("name").and_then(|n| n.as_str()) == Some(model)) {
+                Some(model.to_string())
+            } else {
+                arr.first()
+                    .and_then(|m| m.get("name").and_then(|n| n.as_str()))
+                    .map(|s| s.to_string())
+            }
+        })
+        .unwrap_or_else(|| model.to_string());
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(20))
+        .build();
+    let endpoint = format!("{}/api/generate", effective_url.trim_end_matches('/'));
+    let ok = agent
+        .post(&endpoint)
+        .send_json(json!({
+            "model": chosen,
+            "prompt": "",
+            "keep_alive": "15m",
+            "stream": false,
+            "options": {
+                "num_ctx": context_len.clamp(4096, 64000),
+                "temperature": sampling.temperature,
+                "top_p": sampling.top_p,
+                "repeat_penalty": sampling.repeat_penalty
+            }
+        }))
+        .map(|r| r.status() < 400)
+        .unwrap_or(false);
+
+    json!({
+        "ok": ok,
+        "durationMs": started.elapsed().as_millis() as u64,
+        "model": chosen
+    })
+}
+
 fn send_sse(tx: &mpsc::Sender<Vec<u8>>, payload: Value) {
     let line = format!("data: {}\n\n", payload);
     let _ = tx.send(line.into_bytes());
 }
 
 fn try_official_claude_cli(
-    root: &Path,
+    root_opt: Option<&Path>,
     effective_ollama_url: &str,
     chosen_model: &str,
+    context_len: usize,
+    sampling: SamplingParams,
     augmented_prompt: &str,
     auto_apply: bool,
     auto_run_terminal: bool,
@@ -920,6 +903,13 @@ fn try_official_claude_cli(
         allowed.push("Bash");
     }
     let allowed_tools = allowed.join(",");
+    let ctx_str = context_len.clamp(4096, 64000).to_string();
+    let temp_str = format!("{:.2}", sampling.temperature);
+    let top_p_str = format!("{:.2}", sampling.top_p);
+    let repeat_str = format!("{:.2}", sampling.repeat_penalty);
+    let cwd = root_opt
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(default_fallback_dir);
 
     for bin in candidates {
         let mut cmd = Command::new(bin);
@@ -929,6 +919,7 @@ fn try_official_claude_cli(
             "--output-format",
             "stream-json",
             "--verbose",
+            "--include-partial-messages",
             "--model",
             chosen_model,
             "--max-turns",
@@ -936,11 +927,14 @@ fn try_official_claude_cli(
             "--allowedTools",
             &allowed_tools,
         ])
-        .current_dir(root)
+        .current_dir(&cwd)
         .env("ANTHROPIC_BASE_URL", effective_ollama_url)
         .env("ANTHROPIC_AUTH_TOKEN", "ollama")
         .env("ANTHROPIC_API_KEY", "")
-        .env("OLLAMA_CONTEXT_LENGTH", "64000")
+        .env("OLLAMA_CONTEXT_LENGTH", &ctx_str)
+        .env("OLLAMA_TEMPERATURE", &temp_str)
+        .env("OLLAMA_TOP_P", &top_p_str)
+        .env("OLLAMA_REPEAT_PENALTY", &repeat_str)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -957,6 +951,7 @@ fn try_official_claude_cli(
         );
 
         let mut emitted_text = false;
+        let mut streamed_in_turn = false;
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
@@ -977,6 +972,7 @@ fn try_official_claude_cli(
                     {
                         if !delta_txt.is_empty() {
                             emitted_text = true;
+                            streamed_in_turn = true;
                             send_sse(tx, json!({ "type": "text_delta", "delta": delta_txt }));
                         }
                     }
@@ -988,7 +984,7 @@ fn try_official_claude_cli(
                     {
                         for block in blocks {
                             let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            if btype == "text" {
+                            if btype == "text" && !streamed_in_turn {
                                 if let Some(txt) = block.get("text").and_then(|v| v.as_str()) {
                                     if !txt.is_empty() {
                                         emitted_text = true;
@@ -1021,6 +1017,7 @@ fn try_official_claude_cli(
                             }
                         }
                     }
+                    streamed_in_turn = false;
                 } else if ev_type == "result" && !emitted_text {
                     if let Some(res_txt) = val.get("result").and_then(|v| v.as_str()) {
                         if !res_txt.is_empty() {
@@ -1042,7 +1039,7 @@ fn try_official_claude_cli(
 }
 
 fn execute_agent_tool(
-    root: &Path,
+    root_opt: Option<&Path>,
     name: &str,
     input: &Value,
     auto_apply: bool,
@@ -1051,6 +1048,9 @@ fn execute_agent_tool(
 ) -> Result<String, String> {
     let trace_id = next_id("tr");
     if name == "read_file" {
+        let Some(root) = root_opt else {
+            return Err("No project workspace folder is open. Open a local folder first.".to_string());
+        };
         let rel = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
         let full = resolve_confined_path(root, rel)?;
         let txt = fs::read_to_string(full).map_err(|e| e.to_string())?;
@@ -1069,6 +1069,9 @@ fn execute_agent_tool(
         );
         Ok(txt)
     } else if name == "propose_file_edit" {
+        let Some(root) = root_opt else {
+            return Err("No project workspace folder is open. Open a local folder first.".to_string());
+        };
         let rel = input
             .get("path")
             .and_then(|v| v.as_str())
@@ -1140,7 +1143,10 @@ fn execute_agent_tool(
                     }
                 }),
             );
-            let exec_res = run_terminal_command(root, cmd, 30);
+            let exec_cwd = root_opt
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(default_fallback_dir);
+            let exec_res = run_terminal_command(&exec_cwd, cmd, 30);
             send_sse(
                 tx,
                 json!({
@@ -1211,9 +1217,11 @@ fn execute_agent_tool(
 }
 
 fn run_ollama_native_chat(
-    root: &Path,
+    root_opt: Option<&Path>,
     effective_ollama_url: &str,
     chosen_model: &str,
+    context_len: usize,
+    sampling: SamplingParams,
     system_prompt: &str,
     prompt: &str,
     auto_apply: bool,
@@ -1222,7 +1230,7 @@ fn run_ollama_native_chat(
 ) {
     send_sse(
         tx,
-        json!({ "type": "mode", "label": format!("Ollama Chat API ({chosen_model})") }),
+        json!({ "type": "mode", "label": format!("Ollama Stream API ({chosen_model})") }),
     );
 
     let tools = json!([
@@ -1280,14 +1288,21 @@ fn run_ollama_native_chat(
         .timeout(Duration::from_secs(120))
         .build();
     let endpoint = format!("{}/api/chat", effective_ollama_url.trim_end_matches('/'));
+    let num_ctx = context_len.clamp(4096, 64000);
 
     for _turn in 0..5 {
         let req_body = json!({
             "model": chosen_model,
-            "stream": false,
+            "stream": true,
+            "keep_alive": "15m",
             "tools": tools,
             "messages": messages,
-            "options": { "num_ctx": 32768 }
+            "options": {
+                "num_ctx": num_ctx,
+                "temperature": sampling.temperature,
+                "top_p": sampling.top_p,
+                "repeat_penalty": sampling.repeat_penalty
+            }
         });
 
         let resp = match agent.post(&endpoint).send_json(req_body) {
@@ -1298,34 +1313,50 @@ fn run_ollama_native_chat(
             }
         };
 
-        let Ok(val) = resp.into_json::<Value>() else {
-            send_sse(tx, json!({ "type": "error", "message": "Invalid JSON from Ollama /api/chat" }));
-            break;
-        };
+        let mut full_content = String::new();
+        let mut tool_calls: Vec<Value> = Vec::new();
+        let reader = BufReader::new(resp.into_reader());
 
-        let msg = val.get("message").cloned().unwrap_or(json!({}));
-        if let Some(txt) = msg.get("content").and_then(|v| v.as_str()) {
-            if !txt.is_empty() {
-                send_sse(tx, json!({ "type": "text_delta", "delta": txt }));
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let Some(msg) = chunk.get("message") {
+                if let Some(txt) = msg.get("content").and_then(|v| v.as_str()) {
+                    if !txt.is_empty() {
+                        full_content.push_str(txt);
+                        send_sse(tx, json!({ "type": "text_delta", "delta": txt }));
+                    }
+                }
+                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        tool_calls.push(tc.clone());
+                    }
+                }
+            }
+            if chunk.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+                break;
             }
         }
-
-        let tool_calls = msg
-            .get("tool_calls")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
 
         if tool_calls.is_empty() {
             break;
         }
 
-        messages.push(msg);
+        messages.push(json!({
+            "role": "assistant",
+            "content": full_content,
+            "tool_calls": tool_calls
+        }));
         for call in tool_calls {
             let func = call.get("function").cloned().unwrap_or(json!({}));
             let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = func.get("arguments").cloned().unwrap_or(json!({}));
-            let out = execute_agent_tool(root, name, &args, auto_apply, auto_run_terminal, tx)
+            let out = execute_agent_tool(root_opt, name, &args, auto_apply, auto_run_terminal, tx)
                 .unwrap_or_else(|e| format!("Error: {e}"));
             messages.push(json!({
                 "role": "tool",
@@ -1335,8 +1366,160 @@ fn run_ollama_native_chat(
     }
 }
 
+struct StreamedBlock {
+    kind: String,
+    text: String,
+    tool_id: String,
+    tool_name: String,
+    input_json: String,
+}
+
+fn parse_anthropic_sse_response(
+    resp: ureq::Response,
+    tx: &mpsc::Sender<Vec<u8>>,
+) -> Result<(Vec<Value>, String, bool), String> {
+    let content_type = resp
+        .header("Content-Type")
+        .unwrap_or("")
+        .to_lowercase();
+
+    if content_type.contains("application/json") {
+        let val = resp
+            .into_json::<Value>()
+            .map_err(|e| format!("Invalid JSON from Ollama /v1/messages: {e}"))?;
+        let blocks = val
+            .get("content")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let stop_reason = val
+            .get("stop_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        return Ok((blocks, stop_reason, false));
+    }
+
+    let mut blocks_map: HashMap<usize, StreamedBlock> = HashMap::new();
+    let mut stop_reason = String::new();
+    let reader = BufReader::new(resp.into_reader());
+
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("data:") {
+            continue;
+        }
+        let payload = trimmed.trim_start_matches("data:").trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(payload) else {
+            continue;
+        };
+        let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if ev_type == "content_block_start" {
+            let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let cb = ev.get("content_block").cloned().unwrap_or(json!({}));
+            let kind = cb
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("text")
+                .to_string();
+            let initial_text = cb
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !initial_text.is_empty() {
+                send_sse(tx, json!({ "type": "text_delta", "delta": initial_text }));
+            }
+            let tool_id = cb
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let tool_name = cb
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            blocks_map.insert(
+                idx,
+                StreamedBlock {
+                    kind,
+                    text: initial_text,
+                    tool_id,
+                    tool_name,
+                    input_json: String::new(),
+                },
+            );
+        } else if ev_type == "content_block_delta" {
+            let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let delta = ev.get("delta").cloned().unwrap_or(json!({}));
+            let d_type = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if d_type == "text_delta" {
+                if let Some(txt) = delta.get("text").and_then(|v| v.as_str()) {
+                    if !txt.is_empty() {
+                        send_sse(tx, json!({ "type": "text_delta", "delta": txt }));
+                        let entry = blocks_map.entry(idx).or_insert_with(|| StreamedBlock {
+                            kind: "text".to_string(),
+                            text: String::new(),
+                            tool_id: String::new(),
+                            tool_name: String::new(),
+                            input_json: String::new(),
+                        });
+                        entry.text.push_str(txt);
+                    }
+                }
+            } else if d_type == "input_json_delta" {
+                if let Some(part) = delta.get("partial_json").and_then(|v| v.as_str()) {
+                    if let Some(entry) = blocks_map.get_mut(&idx) {
+                        entry.input_json.push_str(part);
+                    }
+                }
+            }
+        } else if ev_type == "message_delta" {
+            if let Some(sr) = ev
+                .get("delta")
+                .and_then(|d| d.get("stop_reason"))
+                .and_then(|v| v.as_str())
+            {
+                stop_reason = sr.to_string();
+            }
+        }
+    }
+
+    let mut keys: Vec<usize> = blocks_map.keys().copied().collect();
+    keys.sort_unstable();
+    let mut blocks = Vec::new();
+    for k in keys {
+        if let Some(b) = blocks_map.remove(&k) {
+            if b.kind == "tool_use" {
+                let parsed_input = if b.input_json.trim().is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str::<Value>(&b.input_json).unwrap_or(json!({}))
+                };
+                blocks.push(json!({
+                    "type": "tool_use",
+                    "id": b.tool_id,
+                    "name": b.tool_name,
+                    "input": parsed_input
+                }));
+            } else {
+                blocks.push(json!({
+                    "type": "text",
+                    "text": b.text
+                }));
+            }
+        }
+    }
+
+    Ok((blocks, stop_reason, true))
+}
+
 fn run_agent_stream(
-    root: PathBuf,
+    root_opt: Option<PathBuf>,
     body: Value,
     tx: mpsc::Sender<Vec<u8>>,
 ) {
@@ -1373,6 +1556,12 @@ fn run_agent_stream(
         .and_then(|v| v.as_str())
         .unwrap_or("nomic-embed-text")
         .to_string();
+    let context_len = body
+        .get("contextLength")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(16384)
+        .clamp(4096, 64000) as usize;
+    let sampling = parse_sampling_params(&body);
     let use_rag = body
         .get("useVectorRag")
         .and_then(|v| v.as_bool())
@@ -1390,23 +1579,24 @@ fn run_agent_stream(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let mut rag_hits = Vec::new();
     let mut rag_context = String::new();
     if use_rag {
-        let (hits, _) = query_vectors(&root, &prompt, &ollama_url, &embedding_model, 4);
-        if !hits.is_empty() {
-            send_sse(&tx, json!({ "type": "rag_hits", "hits": hits }));
-            rag_context = hits
-                .iter()
-                .map(|h| {
-                    format!(
-                        "--- {}:{}-{} (score {}) ---\n{}",
-                        h.file_path, h.start_line, h.end_line, h.score, h.content
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            rag_hits = hits;
+        if let Some(root) = root_opt.as_deref() {
+            let (hits, _) = query_vectors(root, &prompt, &ollama_url, &embedding_model, 3);
+            if !hits.is_empty() {
+                send_sse(&tx, json!({ "type": "rag_hits", "hits": hits }));
+                rag_context = hits
+                    .iter()
+                    .map(|h| {
+                        let snippet: String = h.content.chars().take(1200).collect();
+                        format!(
+                            "--- {}:{}-{} (score {}) ---\n{}",
+                            h.file_path, h.start_line, h.end_line, h.score, snippet
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+            }
         }
     }
 
@@ -1419,15 +1609,14 @@ fn run_agent_stream(
     if !connected {
         send_sse(
             &tx,
-            json!({ "type": "mode", "label": "Offline Workspace Sandbox (Ollama Not Detected)" }),
+            json!({
+                "type": "error",
+                "message": format!(
+                    "Ollama daemon not reachable at {}. Start Ollama on your PC (e.g. ollama serve) and click Refresh in the Agent panel.",
+                    ollama_url
+                )
+            }),
         );
-        let msg = format!(
-            "Local Ollama was not reachable at `{}`. Retrieved {} local vector hits.\n\nStart Ollama on Windows with:\n`OLLAMA_CONTEXT_LENGTH=64000 ollama serve`\n`ollama pull {}`\nThen click Refresh in the Agent panel.",
-            ollama_url,
-            rag_hits.len(),
-            model
-        );
-        send_sse(&tx, json!({ "type": "text_delta", "delta": msg }));
         send_sse(&tx, json!({ "type": "done" }));
         return;
     }
@@ -1456,8 +1645,10 @@ fn run_agent_stream(
         .unwrap_or(model);
 
     let mut file_list = Vec::new();
-    list_code_files(&root, &root, &mut file_list);
-    file_list.truncate(60);
+    if let Some(root) = root_opt.as_deref() {
+        list_code_files(root, root, &mut file_list);
+        file_list.truncate(40);
+    }
 
     let augmented_prompt = [
         active_file
@@ -1477,9 +1668,11 @@ fn run_agent_stream(
     .join("\n\n");
 
     if try_official_claude_cli(
-        &root,
+        root_opt.as_deref(),
         &effective_ollama_url,
         &chosen_model,
+        context_len,
+        sampling,
         &augmented_prompt,
         auto_apply,
         auto_run_terminal,
@@ -1491,13 +1684,21 @@ fn run_agent_stream(
 
     send_sse(
         &tx,
-        json!({ "type": "mode", "label": format!("Anthropic API -> Ollama ({chosen_model})") }),
+        json!({ "type": "mode", "label": format!("Anthropic Stream -> Ollama ({chosen_model})") }),
     );
 
+    let workspace_line = match root_opt.as_deref() {
+        Some(r) => format!(
+            "operating strictly inside {}.\nProject files:\n{}",
+            r.to_string_lossy(),
+            file_list.join("\n")
+        ),
+        None => "No project folder is currently open. You can still answer questions or propose terminal commands.".to_string(),
+    };
+
     let system_prompt = format!(
-        "You are ForgeCode Local, an offline coding assistant operating strictly inside {}.\nProject files:\n{}\n{}\n{}\nUse tools to read files, propose edits, or run terminal commands inside the workspace.",
-        root.to_string_lossy(),
-        file_list.join("\n"),
+        "You are ForgeCode Local, an offline coding assistant {}.\n{}\n{}\nUse tools to read files, propose edits, or run terminal commands inside the workspace.",
+        workspace_line,
         active_file
             .as_ref()
             .map(|f| format!("Active file in editor: {f}"))
@@ -1556,6 +1757,9 @@ fn run_agent_stream(
         let req_body = json!({
             "model": chosen_model,
             "max_tokens": 4096,
+            "temperature": sampling.temperature,
+            "top_p": sampling.top_p,
+            "stream": true,
             "system": system_prompt,
             "tools": tools,
             "messages": messages,
@@ -1570,9 +1774,11 @@ fn run_agent_stream(
             Ok(r) => r,
             Err(ureq::Error::Status(404, _)) if turn == 0 => {
                 run_ollama_native_chat(
-                    &root,
+                    root_opt.as_deref(),
                     &effective_ollama_url,
                     &chosen_model,
+                    context_len,
+                    sampling,
                     &system_prompt,
                     &prompt,
                     auto_apply,
@@ -1587,21 +1793,19 @@ fn run_agent_stream(
             }
         };
 
-        let Ok(val) = resp.into_json::<Value>() else {
-            send_sse(&tx, json!({ "type": "error", "message": "Invalid JSON from Ollama /v1/messages" }));
-            break;
-        };
-
-        let content_blocks = val
-            .get("content")
-            .and_then(|c| c.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let (content_blocks, stop_reason, already_streamed) =
+            match parse_anthropic_sse_response(resp, &tx) {
+                Ok(parsed) => parsed,
+                Err(err_msg) => {
+                    send_sse(&tx, json!({ "type": "error", "message": err_msg }));
+                    break;
+                }
+            };
 
         let mut tool_results = Vec::new();
         for block in &content_blocks {
             let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if btype == "text" {
+            if btype == "text" && !already_streamed {
                 if let Some(txt) = block.get("text").and_then(|v| v.as_str()) {
                     send_sse(&tx, json!({ "type": "text_delta", "delta": txt }));
                 }
@@ -1610,7 +1814,14 @@ fn run_agent_stream(
                 let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let input = block.get("input").cloned().unwrap_or(json!({}));
 
-                match execute_agent_tool(&root, name, &input, auto_apply, auto_run_terminal, &tx) {
+                match execute_agent_tool(
+                    root_opt.as_deref(),
+                    name,
+                    &input,
+                    auto_apply,
+                    auto_run_terminal,
+                    &tx,
+                ) {
                     Ok(out) => {
                         tool_results.push(json!({
                             "type": "tool_result",
@@ -1630,7 +1841,6 @@ fn run_agent_stream(
             }
         }
 
-        let stop_reason = val.get("stop_reason").and_then(|v| v.as_str()).unwrap_or("");
         if tool_results.is_empty() || stop_reason == "end_turn" {
             break;
         }
@@ -1724,6 +1934,366 @@ fn mime_for_ext(path: &Path) -> &'static str {
     }
 }
 
+const DEFAULT_GITHUB_REPO: &str = "alexa-like/ForgeCode";
+const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn validate_github_repo(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_GITHUB_REPO.to_string());
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() != 2 {
+        return Err("Invalid GitHub repository format. Expected owner/repo.".to_string());
+    }
+    for part in &parts {
+        if part.is_empty()
+            || part.len() > 100
+            || *part == "."
+            || *part == ".."
+            || !part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            return Err("Invalid GitHub repository identifier.".to_string());
+        }
+    }
+    Ok(format!("{}/{}", parts[0], parts[1]))
+}
+
+fn validate_github_download_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err("Installer download URL must use https://".to_string());
+    };
+    let host = rest.split('/').next().unwrap_or("").to_lowercase();
+    let allowed = matches!(
+        host.as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    );
+    if !allowed {
+        return Err("Blocked: installer download URL must be hosted on GitHub Releases.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    let mut nums = Vec::new();
+    for seg in clean.split('.') {
+        let val = seg.parse::<u64>().ok()?;
+        nums.push(val);
+    }
+    match nums.len() {
+        2 => Some((nums[0], nums[1], 0)),
+        3 => Some((nums[0], nums[1], nums[2])),
+        _ => None,
+    }
+}
+
+fn parse_iso8601_unix(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: i64 = s.get(5..7)?.parse().ok()?;
+    let day: i64 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    if days < 0 {
+        return None;
+    }
+    let total = days * 86400 + hour * 3600 + min * 60 + sec;
+    if total >= 0 {
+        Some(total as u64)
+    } else {
+        None
+    }
+}
+
+fn current_exe_mtime_unix() -> Option<u64> {
+    let exe = std::env::current_exe().ok()?;
+    let modified = fs::metadata(exe).ok()?.modified().ok()?;
+    modified.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+fn check_app_update(raw_repo: &str) -> Value {
+    let repo = match validate_github_repo(raw_repo) {
+        Ok(r) => r,
+        Err(e) => {
+            return json!({
+                "currentVersion": CURRENT_APP_VERSION,
+                "latestVersion": null,
+                "updateAvailable": false,
+                "repo": DEFAULT_GITHUB_REPO,
+                "isDesktop": true,
+                "error": e
+            });
+        }
+    };
+
+    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(8))
+        .build();
+
+    let resp = match agent
+        .get(&api_url)
+        .set("User-Agent", "ForgeCode-Local-Updater")
+        .set("Accept", "application/vnd.github+json")
+        .call()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return json!({
+                "currentVersion": CURRENT_APP_VERSION,
+                "latestVersion": null,
+                "updateAvailable": false,
+                "repo": repo,
+                "isDesktop": true,
+                "error": format!("Unable to reach GitHub Releases: {e}")
+            });
+        }
+    };
+
+    let releases: Value = match resp.into_json() {
+        Ok(v) => v,
+        Err(_) => {
+            return json!({
+                "currentVersion": CURRENT_APP_VERSION,
+                "latestVersion": null,
+                "updateAvailable": false,
+                "repo": repo,
+                "isDesktop": true,
+                "error": "Invalid JSON returned from GitHub Releases."
+            });
+        }
+    };
+
+    let Some(arr) = releases.as_array() else {
+        return json!({
+            "currentVersion": CURRENT_APP_VERSION,
+            "latestVersion": null,
+            "updateAvailable": false,
+            "repo": repo,
+            "isDesktop": true,
+            "error": "No releases found on GitHub."
+        });
+    };
+
+    let chosen = arr.iter().find(|r| {
+        let draft = r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
+        let pre = r.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false);
+        !draft && !pre
+    });
+
+    let Some(rel) = chosen else {
+        return json!({
+            "currentVersion": CURRENT_APP_VERSION,
+            "latestVersion": CURRENT_APP_VERSION,
+            "updateAvailable": false,
+            "repo": repo,
+            "isDesktop": true
+        });
+    };
+
+    let tag_name = rel
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(CURRENT_APP_VERSION);
+    let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let release_name = rel
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(tag_name)
+        .to_string();
+    let release_notes = rel
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let published_at = rel
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let assets = rel
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let exe_asset = assets
+        .iter()
+        .find(|a| {
+            let n = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            n.ends_with("setup.exe") || n.ends_with("-setup.exe")
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                a.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .ends_with(".exe")
+            })
+        });
+
+    let download_url = exe_asset
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let asset_name = exe_asset
+        .and_then(|a| a.get("name"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let asset_updated = exe_asset
+        .and_then(|a| a.get("updated_at"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(&published_at);
+
+    let remote_unix = parse_iso8601_unix(asset_updated).or_else(|| parse_iso8601_unix(&published_at));
+    let local_unix = current_exe_mtime_unix();
+
+    let update_available = if download_url.is_some() {
+        match (parse_semver(&latest_version), parse_semver(CURRENT_APP_VERSION)) {
+            (Some(lat), Some(cur)) if lat > cur => true,
+            (Some(lat), Some(cur)) if lat == cur => match (remote_unix, local_unix) {
+                (Some(rem), Some(loc)) => rem > loc.saturating_add(300),
+                _ => false,
+            },
+            (Some(_), Some(_)) => false,
+            _ => latest_version != CURRENT_APP_VERSION,
+        }
+    } else {
+        false
+    };
+
+    json!({
+        "currentVersion": CURRENT_APP_VERSION,
+        "latestVersion": latest_version,
+        "updateAvailable": update_available,
+        "releaseName": release_name,
+        "releaseNotes": release_notes,
+        "publishedAt": published_at,
+        "downloadUrl": download_url,
+        "assetName": asset_name,
+        "repo": repo,
+        "isDesktop": true
+    })
+}
+
+fn install_app_update(raw_url: &str) -> Result<Value, String> {
+    let url = validate_github_download_url(raw_url)?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(120))
+        .build();
+    let resp = agent
+        .get(&url)
+        .set("User-Agent", "ForgeCode-Local-Updater")
+        .call()
+        .map_err(|e| format!("Failed to download installer: {e}"))?;
+
+    let installer_path = std::env::temp_dir().join("forgecode-local-update-setup.exe");
+    let mut reader = resp.into_reader();
+    let mut file = fs::File::create(&installer_path)
+        .map_err(|e| format!("Failed to create temporary installer file: {e}"))?;
+
+    const MAX_INSTALLER_BYTES: usize = 200 * 1024 * 1024;
+    let mut buf = [0_u8; 32 * 1024];
+    let mut total_bytes: usize = 0;
+    let mut header_bytes = [0_u8; 2];
+    let mut header_len = 0usize;
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Download stream failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total_bytes += n;
+        if total_bytes > MAX_INSTALLER_BYTES {
+            let _ = fs::remove_file(&installer_path);
+            return Err("Downloaded installer exceeds safety size limit.".to_string());
+        }
+        if header_len < 2 {
+            let take = (2 - header_len).min(n);
+            header_bytes[header_len..header_len + take].copy_from_slice(&buf[..take]);
+            header_len += take;
+        }
+        io::Write::write_all(&mut file, &buf[..n])
+            .map_err(|e| format!("Failed writing installer: {e}"))?;
+    }
+    drop(file);
+
+    if total_bytes < 100 * 1024 || header_bytes != [b'M', b'Z'] {
+        let _ = fs::remove_file(&installer_path);
+        return Err("Downloaded file is not a valid Windows executable installer.".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let current_exe = std::env::current_exe()
+            .unwrap_or_else(|_| PathBuf::from("forgecode-local.exe"));
+        let installer_ps = installer_path.to_string_lossy().replace('\'', "''");
+        let relaunch_ps = current_exe.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Start-Sleep -Milliseconds 700; Start-Process -FilePath '{installer_ps}' -ArgumentList '/S' -Wait; $exe = '{relaunch_ps}'; if (!(Test-Path $exe)) {{ $exe = Join-Path $env:LOCALAPPDATA 'ForgeCode Local\\forgecode-local.exe' }}; if (Test-Path $exe) {{ Start-Process -FilePath $exe }}"
+        );
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ]);
+        cmd.creation_flags(0x08000000);
+        cmd.spawn()
+            .map_err(|e| format!("Failed to launch silent updater: {e}"))?;
+
+        thread::spawn(|| {
+            thread::sleep(Duration::from_millis(350));
+            std::process::exit(0);
+        });
+
+        Ok(json!({
+            "ok": true,
+            "message": "Installing update and restarting ForgeCode Local..."
+        }))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = fs::remove_file(&installer_path);
+        Err("Silent .exe installer updates run inside the installed Windows desktop app.".to_string())
+    }
+}
+
 const PREVIEW_CONSOLE_SHIM: &str = r#"<script>
 (function() {
   function send(level, args) {
@@ -1748,12 +2318,9 @@ const PREVIEW_CONSOLE_SHIM: &str = r#"<script>
 })();
 </script>"#;
 
-pub fn start_embedded_server(sample_root: PathBuf) -> String {
-    seed_sample_workspace(&sample_root);
-
+pub fn start_embedded_server() -> String {
     let state = Arc::new(AppBackendState {
-        workspace_root: Mutex::new(sample_root.clone()),
-        sample_root,
+        workspace_root: Mutex::new(None),
     });
 
     let server = Server::http("127.0.0.1:0").expect("failed to bind local backend port");
@@ -1795,8 +2362,7 @@ pub fn start_embedded_server(sample_root: PathBuf) -> String {
                         200,
                         json!({
                             "info": info,
-                            "tree": tree,
-                            "sampleRoot": state.sample_root.to_string_lossy()
+                            "tree": tree
                         }),
                     ));
                 } else if path == "/api/workspace/open" && method == Method::Post {
@@ -1813,12 +2379,19 @@ pub fn start_embedded_server(sample_root: PathBuf) -> String {
                         ));
                         return;
                     }
-                    *state.workspace_root.lock().unwrap() = target;
+                    *state.workspace_root.lock().unwrap() = Some(target);
                     let (info, tree) = build_workspace_info(&state);
                     let _ = request.respond(json_response(200, json!({ "info": info, "tree": tree })));
                 } else if path == "/api/workspace/file" && method == Method::Get {
                     let rel = query.get("path").cloned().unwrap_or_default();
-                    let root = state.workspace_root.lock().unwrap().clone();
+                    let maybe_root = state.workspace_root.lock().unwrap().clone();
+                    let Some(root) = maybe_root else {
+                        let _ = request.respond(json_response(
+                            400,
+                            json!({ "error": "No project workspace folder is currently open." }),
+                        ));
+                        return;
+                    };
                     match resolve_confined_path(&root, &rel) {
                         Ok(full) if full.is_file() => {
                             let content = fs::read_to_string(&full).unwrap_or_default();
@@ -1848,7 +2421,14 @@ pub fn start_embedded_server(sample_root: PathBuf) -> String {
                         ));
                         return;
                     };
-                    let root = state.workspace_root.lock().unwrap().clone();
+                    let maybe_root = state.workspace_root.lock().unwrap().clone();
+                    let Some(root) = maybe_root else {
+                        let _ = request.respond(json_response(
+                            400,
+                            json!({ "error": "No project workspace folder is currently open." }),
+                        ));
+                        return;
+                    };
                     match resolve_confined_path(&root, rel) {
                         Ok(full) => {
                             if let Some(parent) = full.parent() {
@@ -1871,7 +2451,14 @@ pub fn start_embedded_server(sample_root: PathBuf) -> String {
                     }
                 } else if path == "/api/workspace/file" && method == Method::Delete {
                     let rel = query.get("path").cloned().unwrap_or_default();
-                    let root = state.workspace_root.lock().unwrap().clone();
+                    let maybe_root = state.workspace_root.lock().unwrap().clone();
+                    let Some(root) = maybe_root else {
+                        let _ = request.respond(json_response(
+                            400,
+                            json!({ "error": "No project workspace folder is currently open." }),
+                        ));
+                        return;
+                    };
                     match resolve_confined_path(&root, &rel) {
                         Ok(full) if full != root && full.exists() => {
                             let _ = if full.is_dir() {
@@ -1902,7 +2489,12 @@ pub fn start_embedded_server(sample_root: PathBuf) -> String {
                         ));
                         return;
                     }
-                    let root = state.workspace_root.lock().unwrap().clone();
+                    let root = state
+                        .workspace_root
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(default_fallback_dir);
                     let result = run_terminal_command(&root, command, 30);
                     let _ = request.respond(json_response(
                         200,
@@ -1919,8 +2511,19 @@ pub fn start_embedded_server(sample_root: PathBuf) -> String {
                         .get("embeddingModel")
                         .cloned()
                         .unwrap_or_else(|| "nomic-embed-text".to_string());
-                    let root = state.workspace_root.lock().unwrap().clone();
-                    let stats = get_vector_stats(&root, &model);
+                    let maybe_root = state.workspace_root.lock().unwrap().clone();
+                    let stats = match maybe_root {
+                        Some(root) => get_vector_stats(&root, &model),
+                        None => VectorIndexStats {
+                            indexed: false,
+                            file_count: 0,
+                            chunk_count: 0,
+                            embedding_model: model,
+                            embedding_mode: "local-lexical".to_string(),
+                            last_indexed_at: None,
+                            db_path: ".forgecode/vectors.json".to_string(),
+                        },
+                    };
                     let _ = request.respond(json_response(200, json!(stats)));
                 } else if path == "/api/vector/index" && method == Method::Post {
                     let raw_url = body_json
@@ -1938,7 +2541,14 @@ pub fn start_embedded_server(sample_root: PathBuf) -> String {
                             return;
                         }
                     };
-                    let root = state.workspace_root.lock().unwrap().clone();
+                    let maybe_root = state.workspace_root.lock().unwrap().clone();
+                    let Some(root) = maybe_root else {
+                        let _ = request.respond(json_response(
+                            400,
+                            json!({ "error": "Open a project folder before indexing vectors." }),
+                        ));
+                        return;
+                    };
                     match index_workspace_vectors(&root, &clean_url, model) {
                         Ok(stats) => {
                             let _ = request.respond(json_response(200, json!(stats)));
@@ -1966,7 +2576,23 @@ pub fn start_embedded_server(sample_root: PathBuf) -> String {
                         .and_then(|v| v.as_u64())
                         .unwrap_or(6)
                         .clamp(1, 12) as usize;
-                    let root = state.workspace_root.lock().unwrap().clone();
+                    let maybe_root = state.workspace_root.lock().unwrap().clone();
+                    let Some(root) = maybe_root else {
+                        let stats = VectorIndexStats {
+                            indexed: false,
+                            file_count: 0,
+                            chunk_count: 0,
+                            embedding_model: model.to_string(),
+                            embedding_mode: "local-lexical".to_string(),
+                            last_indexed_at: None,
+                            db_path: ".forgecode/vectors.json".to_string(),
+                        };
+                        let _ = request.respond(json_response(
+                            200,
+                            json!({ "hits": [], "stats": stats }),
+                        ));
+                        return;
+                    };
                     if q.is_empty() {
                         let stats = get_vector_stats(&root, model);
                         let _ = request.respond(json_response(
@@ -1994,10 +2620,26 @@ pub fn start_embedded_server(sample_root: PathBuf) -> String {
                         .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
                     let status = check_ollama_status(&raw_url);
                     let _ = request.respond(json_response(200, status));
+                } else if path == "/api/ollama/warmup" && method == Method::Post {
+                    let raw_url = body_json
+                        .get("ollamaUrl")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("http://127.0.0.1:11434");
+                    let model = body_json
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("qwen3-coder");
+                    let ctx_len = body_json
+                        .get("contextLength")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(16384) as usize;
+                    let sampling = parse_sampling_params(&body_json);
+                    let result = warmup_ollama_model(raw_url, model, ctx_len, sampling);
+                    let _ = request.respond(json_response(200, result));
                 } else if path == "/api/agent/stream" && method == Method::Post {
                     let (tx, rx) = mpsc::channel();
-                    let root = state.workspace_root.lock().unwrap().clone();
-                    thread::spawn(move || run_agent_stream(root, body_json, tx));
+                    let root_opt = state.workspace_root.lock().unwrap().clone();
+                    thread::spawn(move || run_agent_stream(root_opt, body_json, tx));
 
                     let mut headers = vec![
                         Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream; charset=utf-8"[..]).unwrap(),
@@ -2011,9 +2653,35 @@ pub fn start_embedded_server(sample_root: PathBuf) -> String {
                     };
                     let resp = Response::new(StatusCode(200), headers, reader, None, None);
                     let _ = request.respond(resp);
+                } else if path == "/api/app/update-check" && method == Method::Get {
+                    let repo = query
+                        .get("repo")
+                        .cloned()
+                        .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string());
+                    let info = check_app_update(&repo);
+                    let _ = request.respond(json_response(200, info));
+                } else if path == "/api/app/update-install" && method == Method::Post {
+                    let url = body_json
+                        .get("downloadUrl")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    match install_app_update(url) {
+                        Ok(res) => {
+                            let _ = request.respond(json_response(200, res));
+                        }
+                        Err(err) => {
+                            let _ = request.respond(json_response(400, json!({ "error": err })));
+                        }
+                    }
                 } else if let Some(rel_raw) = path.strip_prefix("/api/preview/raw/") {
                     let rel = if rel_raw.is_empty() { "index.html" } else { rel_raw };
-                    let root = state.workspace_root.lock().unwrap().clone();
+                    let maybe_root = state.workspace_root.lock().unwrap().clone();
+                    let Some(root) = maybe_root else {
+                        let _ = request.respond(
+                            Response::from_string("No workspace open").with_status_code(StatusCode(404)),
+                        );
+                        return;
+                    };
                     match resolve_confined_path(&root, rel) {
                         Ok(full) if full.is_file() => {
                             let mime = mime_for_ext(&full);

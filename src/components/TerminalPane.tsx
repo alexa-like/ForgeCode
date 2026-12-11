@@ -72,7 +72,7 @@ export function TerminalPane({
               PC Terminal · Workspace Shell
             </p>
             <p className="text-[11px] font-mono text-[var(--fc-muted)] truncate">
-              cwd: {workspaceRoot || 'workspace-sample'}
+              cwd: {workspaceRoot || 'Home directory'}
             </p>
           </div>
         </div>

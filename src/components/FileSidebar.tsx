@@ -7,16 +7,17 @@ import {
   FilePlus2,
   Folder,
   FolderOpen,
+  RefreshCw,
   Search,
   Trash2,
 } from 'lucide-react';
 import { isTauriDesktop, pickNativeWorkspaceFolder } from '../lib/api';
-import type { FileNode, VectorChunkHit, VectorIndexStats } from '../types/ide';
+import type { AppUpdateInfo, FileNode, VectorChunkHit, VectorIndexStats } from '../types/ide';
 
 interface FileSidebarProps {
   workspaceName: string;
   workspaceRoot: string;
-  isSampleWorkspace: boolean;
+  hasWorkspace: boolean;
   tree: FileNode[];
   activeFilePath: string | null;
   vectorStats: VectorIndexStats;
@@ -25,16 +26,20 @@ interface FileSidebarProps {
   onCreateFile: (path: string) => void;
   onDeleteFile: (path: string) => void;
   onOpenWorkspacePath: (rootPath: string) => void;
-  onResetSampleWorkspace: () => void;
   onIndexWorkspace: () => void;
   onSearchVectors: (query: string) => Promise<VectorChunkHit[]>;
   onOpenFileAtLine: (path: string, line: number) => void;
+  appVersion: string;
+  updateInfo: AppUpdateInfo | null;
+  isCheckingUpdates: boolean;
+  onCheckUpdates: () => void;
+  onOpenUpdateModal: () => void;
 }
 
 export function FileSidebar({
   workspaceName,
   workspaceRoot,
-  isSampleWorkspace,
+  hasWorkspace,
   tree,
   activeFilePath,
   vectorStats,
@@ -43,10 +48,14 @@ export function FileSidebar({
   onCreateFile,
   onDeleteFile,
   onOpenWorkspacePath,
-  onResetSampleWorkspace,
   onIndexWorkspace,
   onSearchVectors,
   onOpenFileAtLine,
+  appVersion,
+  updateInfo,
+  isCheckingUpdates,
+  onCheckUpdates,
+  onOpenUpdateModal,
 }: FileSidebarProps) {
   const [sidebarTab, setSidebarTab] = useState<'files' | 'vector'>('files');
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
@@ -161,6 +170,18 @@ export function FileSidebar({
     });
   };
 
+  const handleTriggerOpenFolder = async () => {
+    if (isTauriDesktop()) {
+      const chosen = await pickNativeWorkspaceFolder();
+      if (chosen) {
+        onOpenWorkspacePath(chosen);
+        return;
+      }
+    }
+    setFolderDraft(workspaceRoot);
+    setShowFolderInput((v) => !v);
+  };
+
   return (
     <aside className="w-64 shrink-0 border-r border-[var(--fc-border)] bg-[var(--fc-surface)] flex flex-col min-h-0">
       <div className="p-3 border-b border-[var(--fc-border)] space-y-2.5">
@@ -174,17 +195,7 @@ export function FileSidebar({
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              onClick={async () => {
-                if (isTauriDesktop()) {
-                  const chosen = await pickNativeWorkspaceFolder();
-                  if (chosen) {
-                    onOpenWorkspacePath(chosen);
-                    return;
-                  }
-                }
-                setFolderDraft(workspaceRoot);
-                setShowFolderInput((v) => !v);
-              }}
+              onClick={handleTriggerOpenFolder}
               title="Open local project folder"
               className="p-1.5 rounded border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] transition-colors"
             >
@@ -192,9 +203,10 @@ export function FileSidebar({
             </button>
             <button
               type="button"
+              disabled={!hasWorkspace}
               onClick={() => setShowNewFileInput((v) => !v)}
               title="New file"
-              className="p-1.5 rounded border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] transition-colors"
+              className="p-1.5 rounded border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] disabled:opacity-40 transition-colors"
             >
               <FilePlus2 className="w-3.5 h-3.5" />
             </button>
@@ -210,26 +222,12 @@ export function FileSidebar({
               placeholder="C:\\Projects\\my-app"
               className="w-full px-2.5 py-1.5 text-xs font-mono rounded bg-[var(--fc-canvas)] border border-[var(--fc-border)] text-[var(--fc-text)] focus:outline-none focus:border-[var(--fc-accent)]"
             />
-            <div className="flex items-center gap-1.5">
-              <button
-                type="submit"
-                className="flex-1 py-1 px-2 text-xs font-medium rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] whitespace-nowrap"
-              >
-                Open Path
-              </button>
-              {!isSampleWorkspace && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onResetSampleWorkspace();
-                    setShowFolderInput(false);
-                  }}
-                  className="py-1 px-2 text-xs rounded border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] whitespace-nowrap"
-                >
-                  Sample
-                </button>
-              )}
-            </div>
+            <button
+              type="submit"
+              className="w-full py-1 px-2 text-xs font-medium rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] whitespace-nowrap"
+            >
+              Open Path
+            </button>
           </form>
         )}
 
@@ -280,8 +278,22 @@ export function FileSidebar({
       {sidebarTab === 'files' ? (
         <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
           {tree.length === 0 ? (
-            <div className="p-4 text-center text-xs text-[var(--fc-muted)]">
-              No files found in this folder.
+            <div className="p-4 text-center space-y-3">
+              <p className="text-xs text-[var(--fc-muted)] leading-relaxed">
+                {hasWorkspace
+                  ? 'No files found in this folder.'
+                  : 'No project folder is open. Select a local repository to browse files and run code edits.'}
+              </p>
+              {!hasWorkspace && (
+                <button
+                  type="button"
+                  onClick={handleTriggerOpenFolder}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] hover:opacity-90 transition-opacity whitespace-nowrap"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  Open Project Folder
+                </button>
+              )}
             </div>
           ) : (
             renderNodes(tree)
@@ -358,6 +370,31 @@ export function FileSidebar({
           </div>
         </div>
       )}
+
+      <div className="px-3 py-2 border-t border-[var(--fc-border)] flex items-center justify-between gap-2 text-[11px] text-[var(--fc-muted)]">
+        <span className="font-mono tabular-nums whitespace-nowrap shrink-0">
+          v{updateInfo?.currentVersion || appVersion}
+        </span>
+        {updateInfo?.updateAvailable ? (
+          <button
+            type="button"
+            onClick={onOpenUpdateModal}
+            className="font-medium text-[var(--fc-accent)] hover:underline whitespace-nowrap shrink-0"
+          >
+            Update v{updateInfo.latestVersion} Ready
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={onCheckUpdates}
+            disabled={isCheckingUpdates}
+            className="inline-flex items-center gap-1 text-[var(--fc-muted)] hover:text-[var(--fc-text)] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-3 h-3 ${isCheckingUpdates ? 'animate-spin' : ''}`} />
+            {isCheckingUpdates ? 'Checking...' : 'Check Updates'}
+          </button>
+        )}
+      </div>
     </aside>
   );
 }

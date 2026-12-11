@@ -10,7 +10,7 @@ export interface FileNode {
 export interface WorkspaceInfo {
   rootPath: string;
   name: string;
-  isSampleWorkspace: boolean;
+  hasWorkspace: boolean;
   fileCount: number;
   hasHtmlPreview: boolean;
   previewEntry: string | null;
@@ -69,6 +69,12 @@ export interface OllamaStatus {
   error?: string;
 }
 
+export interface OllamaSamplingConfig {
+  temperature: number;
+  topP: number;
+  repeatPenalty: number;
+}
+
 export interface AgentToolTrace {
   id: string;
   toolName: string;
@@ -83,10 +89,28 @@ export interface AgentMessage {
   content: string;
   timestamp: number;
   modeLabel?: string;
+  ttftMs?: number;
+  streamChars?: number;
+  streamDurationMs?: number;
+  streamStartedAt?: number;
   toolTraces?: AgentToolTrace[];
   ragHits?: VectorChunkHit[];
   proposedDiffIds?: string[];
   proposedTerminalIds?: string[];
+}
+
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseName?: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+  downloadUrl?: string;
+  assetName?: string;
+  repo: string;
+  isDesktop: boolean;
+  error?: string;
 }
 
 export interface ThemeTokens {

@@ -89,7 +89,7 @@ export function VectorIndexPane({
             type="text"
             value={queryText}
             onChange={(e) => setQueryText(e.target.value)}
-            placeholder="Ask a semantic query (e.g. 'how is monthly runway calculated' or 'card layout styling')"
+            placeholder="Ask a semantic query (e.g. 'authentication middleware' or 'API error handling')"
             className="w-full pl-9 pr-4 py-2.5 text-sm rounded-lg bg-[var(--fc-surface)] border border-[var(--fc-border)] text-[var(--fc-text)] focus:outline-none focus:border-[var(--fc-accent)]"
           />
         </div>

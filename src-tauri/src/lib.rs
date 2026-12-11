@@ -22,12 +22,7 @@ fn pick_workspace_folder() -> Option<String> {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_local_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("forgecode-local"));
-            let sample_dir = data_dir.join("workspace-sample");
-            let base_url = backend::start_embedded_server(sample_dir);
+            let base_url = backend::start_embedded_server();
             app.manage(BackendUrlState(base_url));
             Ok(())
         })
