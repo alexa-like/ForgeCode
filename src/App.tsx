@@ -1218,7 +1218,12 @@ export default function App() {
               const info = (ev as unknown as { info?: WorkspaceInfo }).info;
               const tree = (ev as unknown as { tree?: FileNode[] }).tree;
               if (info) {
-                setWorkspaceInfo(info);
+                setWorkspaceInfo((prev) => {
+                  if (!prev.hasWorkspace || prev.rootPath !== info.rootPath) {
+                    showToast(`Workspace ready: ${info.name || 'Project'}`);
+                  }
+                  return info;
+                });
                 try {
                   localStorage.setItem(STORAGE_LAST_WORKSPACE_KEY, info.rootPath);
                 } catch {
@@ -1227,7 +1232,6 @@ export default function App() {
               }
               if (tree) setFileTree(tree);
               setPreviewRevision((r) => r + 1);
-              showToast(`Workspace ready: ${info?.name || 'Project'}`);
             } else if (ev.type === 'terminal_proposal' && ev.proposal) {
               const tProposal = ev.proposal as TerminalCommandProposal;
               setTerminalProposals((prev) => [tProposal, ...prev]);

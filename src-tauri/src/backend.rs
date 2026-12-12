@@ -1038,6 +1038,195 @@ fn try_official_claude_cli(
     false
 }
 
+fn build_workspace_snapshot_for_root(root: &Path) -> (WorkspaceInfo, Vec<FileNode>) {
+    let mut count = 0;
+    let tree = walk_dir(root, root, &mut count);
+    let mut preview_entry = None;
+    for candidate in ["index.html", "public/index.html", "dist/index.html"] {
+        if let Ok(p) = resolve_confined_path(root, candidate) {
+            if p.is_file() {
+                preview_entry = Some(candidate.to_string());
+                break;
+            }
+        }
+    }
+    let name = root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| root.to_string_lossy().to_string());
+    let info = WorkspaceInfo {
+        root_path: root.to_string_lossy().to_string(),
+        name,
+        has_workspace: true,
+        file_count: count,
+        has_html_preview: preview_entry.is_some(),
+        preview_entry,
+    };
+    (info, tree)
+}
+
+fn emit_workspace_snapshot(tx: &mpsc::Sender<Vec<u8>>, root: &Path) {
+    let (info, tree) = build_workspace_snapshot_for_root(root);
+    send_sse(
+        tx,
+        json!({ "type": "workspace_updated", "info": info, "tree": tree }),
+    );
+}
+
+fn extract_html_attr_paths(html: &str, tag_prefix: &str, attr: &str, ext_filter: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = html.to_lowercase();
+    let mut search_from = 0;
+    while let Some(pos) = lower[search_from..].find(tag_prefix) {
+        let abs_start = search_from + pos;
+        let Some(tag_end_rel) = lower[abs_start..].find('>') else {
+            break;
+        };
+        let tag_raw = &html[abs_start..abs_start + tag_end_rel + 1];
+        let tag_lower = &lower[abs_start..abs_start + tag_end_rel + 1];
+        let needle = format!("{attr}=");
+        if let Some(attr_pos) = tag_lower.find(&needle) {
+            let after_eq = &tag_raw[attr_pos + needle.len()..].trim_start();
+            if let Some(quote) = after_eq.chars().next() {
+                if quote == '"' || quote == '\'' {
+                    let rest = &after_eq[1..];
+                    if let Some(q_end) = rest.find(quote) {
+                        let raw_val = rest[..q_end].trim().trim_start_matches("./");
+                        let val_lower = raw_val.to_lowercase();
+                        if !raw_val.is_empty()
+                            && !val_lower.starts_with("http")
+                            && !val_lower.starts_with("//")
+                            && ext_filter.iter().any(|e| val_lower.ends_with(e))
+                        {
+                            out.push(raw_val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        search_from = abs_start + tag_end_rel + 1;
+    }
+    out
+}
+
+fn run_static_or_project_verification(root: &Path) -> (bool, String, i32, String) {
+    let pkg_path = root.join("package.json");
+    if pkg_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&pkg_path) {
+            if let Ok(pkg) = serde_json::from_str::<Value>(&raw) {
+                if let Some(scripts) = pkg.get("scripts").and_then(|v| v.as_object()) {
+                    let cmd = if scripts.contains_key("typecheck") {
+                        Some("npm run typecheck")
+                    } else if scripts.contains_key("test")
+                        && !scripts["test"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("no test specified")
+                    {
+                        Some("npm test")
+                    } else if scripts.contains_key("lint") {
+                        Some("npm run lint")
+                    } else if scripts.contains_key("build") {
+                        Some("npm run build")
+                    } else {
+                        None
+                    };
+                    if let Some(c) = cmd {
+                        let res = run_terminal_command(root, c, 45);
+                        let code = res.exit_code.unwrap_or(1);
+                        let passed = code == 0;
+                        let combined = format!("{}\n{}", res.stdout, res.stderr).trim().to_string();
+                        return (passed, c.to_string(), code, combined);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    list_code_files(root, root, &mut files);
+    let mut checked = Vec::new();
+    let mut issues = Vec::new();
+
+    for rel in files {
+        let lower = rel.to_lowercase();
+        if !lower.ends_with(".html") && !lower.ends_with(".htm") && !lower.ends_with(".css") {
+            continue;
+        }
+        checked.push(rel.clone());
+        let Ok(full) = resolve_confined_path(root, &rel) else {
+            issues.push(format!("Invalid path: {rel}"));
+            continue;
+        };
+        let Ok(content) = fs::read_to_string(&full) else {
+            issues.push(format!("Unable to read {rel}"));
+            continue;
+        };
+        if content.trim().is_empty() {
+            issues.push(format!("{rel} is empty"));
+            continue;
+        }
+        if lower.ends_with(".html") || lower.ends_with(".htm") {
+            let mut assets = extract_html_attr_paths(&content, "<link", "href", &[".css"]);
+            assets.extend(extract_html_attr_paths(&content, "<script", "src", &[".js", ".mjs"]));
+            let parent_rel = Path::new(&rel).parent().and_then(|p| p.to_str()).unwrap_or("");
+            for asset in assets {
+                let joined = if parent_rel.is_empty() {
+                    asset.clone()
+                } else {
+                    format!("{parent_rel}/{asset}")
+                };
+                match resolve_confined_path(root, &joined) {
+                    Ok(p) if p.is_file() => {}
+                    _ => issues.push(format!("{rel}: referenced asset \"{asset}\" missing on disk")),
+                }
+            }
+        }
+        if lower.ends_with(".css") {
+            let mut depth: i32 = 0;
+            for ch in content.chars() {
+                if ch == '{' {
+                    depth += 1;
+                } else if ch == '}' {
+                    depth -= 1;
+                }
+                if depth < 0 {
+                    issues.push(format!("{rel}: unexpected closing brace '}}'"));
+                    break;
+                }
+            }
+            if depth > 0 {
+                issues.push(format!("{rel}: {depth} unclosed CSS brace(s)"));
+            }
+        }
+    }
+
+    let passed = issues.is_empty() && !checked.is_empty();
+    let output = if passed {
+        format!(
+            "Verified {} workspace file(s) ({}): HTML asset links and CSS syntax passed.",
+            checked.len(),
+            checked.join(", ")
+        )
+    } else if !issues.is_empty() {
+        format!("Verification failed:\n- {}", issues.join("\n- "))
+    } else {
+        "No verifiable HTML/CSS/build target files found in workspace.".to_string()
+    };
+    (
+        passed,
+        "forgecode-verify (workspace static & build check)".to_string(),
+        if passed { 0 } else { 1 },
+        output,
+    )
+}
+
+struct ToolExecOutcome {
+    output: String,
+    mutated_file: bool,
+    ran_command: bool,
+}
+
 fn execute_agent_tool(
     root_opt: Option<&Path>,
     name: &str,
@@ -1045,9 +1234,38 @@ fn execute_agent_tool(
     auto_apply: bool,
     auto_run_terminal: bool,
     tx: &mpsc::Sender<Vec<u8>>,
-) -> Result<String, String> {
+) -> Result<ToolExecOutcome, String> {
     let trace_id = next_id("tr");
-    if name == "read_file" {
+    if name == "list_files" {
+        let Some(root) = root_opt else {
+            return Err("No project workspace folder is open. Open a local folder first.".to_string());
+        };
+        let mut files = Vec::new();
+        list_code_files(root, root, &mut files);
+        send_sse(
+            tx,
+            json!({
+                "type": "tool_trace",
+                "trace": {
+                    "id": trace_id,
+                    "toolName": "Read",
+                    "inputSummary": "Workspace files",
+                    "status": "completed",
+                    "outputSummary": format!("{} files", files.len())
+                }
+            }),
+        );
+        let out = if files.is_empty() {
+            "(empty workspace folder)".to_string()
+        } else {
+            files.join("\n")
+        };
+        return Ok(ToolExecOutcome {
+            output: out,
+            mutated_file: false,
+            ran_command: false,
+        });
+    } else if name == "read_file" {
         let Some(root) = root_opt else {
             return Err("No project workspace folder is open. Open a local folder first.".to_string());
         };
@@ -1067,22 +1285,72 @@ fn execute_agent_tool(
                 }
             }),
         );
-        Ok(txt)
-    } else if name == "propose_file_edit" {
+        Ok(ToolExecOutcome {
+            output: txt,
+            mutated_file: false,
+            ran_command: false,
+        })
+    } else if name == "create_folder" {
         let Some(root) = root_opt else {
             return Err("No project workspace folder is open. Open a local folder first.".to_string());
         };
         let rel = input
             .get("path")
+            .or_else(|| input.get("folderPath"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim_start_matches('/')
             .replace('\\', "/");
-        let new_content = input.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        let full = resolve_confined_path(root, &rel)?;
+        fs::create_dir_all(&full).map_err(|e| e.to_string())?;
+        emit_workspace_snapshot(tx, root);
+        send_sse(
+            tx,
+            json!({
+                "type": "tool_trace",
+                "trace": {
+                    "id": trace_id,
+                    "toolName": "Folder",
+                    "inputSummary": rel,
+                    "status": "completed",
+                    "outputSummary": "Directory created"
+                }
+            }),
+        );
+        Ok(ToolExecOutcome {
+            output: format!("Successfully created directory \"{rel}\" on disk."),
+            mutated_file: false,
+            ran_command: false,
+        })
+    } else if name == "create_file" || name == "propose_file_edit" {
+        let Some(root) = root_opt else {
+            return Err("No project workspace folder is open. Open a local folder first.".to_string());
+        };
+        let rel = input
+            .get("path")
+            .or_else(|| input.get("filePath"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .replace('\\', "/");
+        if rel.is_empty() {
+            return Err("File path cannot be empty.".to_string());
+        }
+        let new_content = input
+            .get("content")
+            .or_else(|| input.get("code"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let is_create = name == "create_file";
+        let default_summary = if is_create {
+            format!("Create {rel}")
+        } else {
+            format!("Update {rel}")
+        };
         let summary = input
             .get("summary")
             .and_then(|v| v.as_str())
-            .unwrap_or("Update file");
+            .unwrap_or(&default_summary);
 
         let full_target = resolve_confined_path(root, &rel)?;
         let original = fs::read_to_string(&full_target).unwrap_or_default();
@@ -1092,6 +1360,7 @@ fn execute_agent_tool(
                 let _ = fs::create_dir_all(parent);
             }
             fs::write(&full_target, new_content).map_err(|e| e.to_string())?;
+            emit_workspace_snapshot(tx, root);
         }
         let proposal = json!({
             "id": next_id("diff"),
@@ -1108,18 +1377,74 @@ fn execute_agent_tool(
                 "type": "tool_trace",
                 "trace": {
                     "id": trace_id,
-                    "toolName": "Edit",
+                    "toolName": if is_create { "Write" } else { "Edit" },
                     "inputSummary": rel,
                     "status": if auto_apply { "completed" } else { "queued" },
-                    "outputSummary": if auto_apply { "Applied to disk" } else { "Queued in Diff Reviewer" }
+                    "outputSummary": if auto_apply {
+                        format!("{} bytes written to disk", new_content.len())
+                    } else {
+                        "Queued in Diff Reviewer".to_string()
+                    }
                 }
             }),
         );
         send_sse(tx, json!({ "type": "diff_proposal", "proposal": proposal }));
-        Ok(if auto_apply {
-            format!("Applied edit to {rel}.")
-        } else {
-            format!("Queued diff proposal for {rel} in Diff Reviewer.")
+        Ok(ToolExecOutcome {
+            output: if auto_apply {
+                format!(
+                    "{} file \"{}\" on disk ({} bytes).",
+                    if is_create { "Created" } else { "Updated" },
+                    rel,
+                    new_content.len()
+                )
+            } else {
+                format!("Queued diff proposal for {rel} in Diff Reviewer.")
+            },
+            mutated_file: auto_apply,
+            ran_command: false,
+        })
+    } else if name == "verify_project" {
+        let Some(root) = root_opt else {
+            return Ok(ToolExecOutcome {
+                output: "No project folder open to verify.".to_string(),
+                mutated_file: false,
+                ran_command: true,
+            });
+        };
+        let (passed, cmd, code, output) = run_static_or_project_verification(root);
+        send_sse(
+            tx,
+            json!({
+                "type": "tool_trace",
+                "trace": {
+                    "id": trace_id,
+                    "toolName": "Verify",
+                    "inputSummary": cmd,
+                    "status": if passed { "completed" } else { "error" },
+                    "outputSummary": if passed { "Passed" } else { "Issues found" }
+                }
+            }),
+        );
+        send_sse(
+            tx,
+            json!({
+                "type": "terminal_proposal",
+                "proposal": {
+                    "id": next_id("term"),
+                    "command": cmd,
+                    "reason": "Autonomous project verification",
+                    "status": "executed",
+                    "stdout": output,
+                    "stderr": "",
+                    "exitCode": code,
+                    "createdAt": now_ms()
+                }
+            }),
+        );
+        Ok(ToolExecOutcome {
+            output,
+            mutated_file: false,
+            ran_command: true,
         })
     } else if name == "run_terminal" {
         let cmd = input.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1176,10 +1501,14 @@ fn execute_agent_tool(
                     }
                 }),
             );
-            Ok(format!(
-                "Exit {:?}\nSTDOUT:\n{}\nSTDERR:\n{}",
-                exec_res.exit_code, exec_res.stdout, exec_res.stderr
-            ))
+            Ok(ToolExecOutcome {
+                output: format!(
+                    "Exit {:?}\nSTDOUT:\n{}\nSTDERR:\n{}",
+                    exec_res.exit_code, exec_res.stdout, exec_res.stderr
+                ),
+                mutated_file: false,
+                ran_command: true,
+            })
         } else {
             send_sse(
                 tx,
@@ -1207,9 +1536,11 @@ fn execute_agent_tool(
                     }
                 }),
             );
-            Ok(format!(
-                "Command \"{cmd}\" queued in PC Terminal tab for user approval."
-            ))
+            Ok(ToolExecOutcome {
+                output: format!("Command \"{cmd}\" queued in PC Terminal tab for user approval."),
+                mutated_file: false,
+                ran_command: true,
+            })
         }
     } else {
         Err(format!("Unsupported tool: {name}"))
@@ -1223,15 +1554,37 @@ fn parse_single_tool_call_value(val: &Value) -> Option<(String, Value)> {
         .or_else(|| val.get("tool"))
         .and_then(|v| v.as_str())?;
 
-    let valid_tools = ["read_file", "propose_file_edit", "run_terminal", "Read", "Edit", "Bash"];
+    let valid_tools = [
+        "list_files",
+        "list_dir",
+        "create_file",
+        "write_file",
+        "create_folder",
+        "make_directory",
+        "mkdir",
+        "read_file",
+        "propose_file_edit",
+        "edit_file",
+        "run_terminal",
+        "terminal",
+        "verify_project",
+        "Read",
+        "Edit",
+        "Write",
+        "Bash",
+        "bash",
+    ];
     if !valid_tools.contains(&name) {
         return None;
     }
 
     let normalized_name = match name {
+        "list_dir" => "list_files",
+        "write_file" | "Write" => "create_file",
+        "make_directory" | "mkdir" => "create_folder",
         "Read" => "read_file",
-        "Edit" => "propose_file_edit",
-        "Bash" => "run_terminal",
+        "Edit" | "edit_file" => "propose_file_edit",
+        "Bash" | "bash" | "terminal" => "run_terminal",
         other => other,
     };
 
@@ -1252,6 +1605,72 @@ fn parse_single_tool_call_value(val: &Value) -> Option<(String, Value)> {
     Some((normalized_name.to_string(), resolved_args))
 }
 
+fn collect_tool_calls_from_value(val: &Value, out: &mut Vec<(String, Value)>) {
+    if let Value::Array(arr) = val {
+        for item in arr {
+            if let Some(call) = parse_single_tool_call_value(item) {
+                out.push(call);
+            }
+        }
+    } else if let Some(call) = parse_single_tool_call_value(val) {
+        out.push(call);
+    }
+}
+
+fn extract_balanced_json_values(text: &str) -> Vec<Value> {
+    let mut parsed = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b != b'{' && b != b'[' {
+            i += 1;
+            continue;
+        }
+        let open = b;
+        let close = if open == b'{' { b'}' } else { b']' };
+        let mut depth: i32 = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end_idx = None;
+        let mut j = i;
+        while j < bytes.len() {
+            let ch = bytes[j];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == b'\\' {
+                    escaped = true;
+                } else if ch == b'"' {
+                    in_string = false;
+                }
+            } else if ch == b'"' {
+                in_string = true;
+            } else if ch == open {
+                depth += 1;
+            } else if ch == close {
+                depth -= 1;
+                if depth == 0 {
+                    end_idx = Some(j);
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if let Some(end) = end_idx {
+            if let Some(slice) = text.get(i..=end) {
+                if let Ok(val) = serde_json::from_str::<Value>(slice) {
+                    parsed.push(val);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    parsed
+}
+
 fn extract_tool_calls_from_text(raw: &str) -> Vec<(String, Value)> {
     let mut results = Vec::new();
     let trimmed = raw.trim();
@@ -1259,70 +1678,246 @@ fn extract_tool_calls_from_text(raw: &str) -> Vec<(String, Value)> {
         return results;
     }
 
-    // 1. Tagged <tool_call>...</tool_call>
-    if let Some(start_tag) = trimmed.find("<tool_call>") {
-        let after_start = &trimmed[start_tag + 11..];
-        let end_idx = after_start.find("</tool_call>").unwrap_or(after_start.len());
-        let inner = after_start[..end_idx].trim();
-        if let Ok(val) = serde_json::from_str::<Value>(inner) {
-            if let Some(call) = parse_single_tool_call_value(&val) {
-                results.push(call);
-                return results;
-            }
-        }
-    }
-
-    // 2. Codeblocks ```json ... ```
-    if let Some(start_block) = trimmed.find("```") {
-        let after_tick = &trimmed[start_block + 3..];
-        let after_lang = if let Some(stripped) = after_tick.strip_prefix("json") {
-            stripped
+    // 1. All <tool_call>...</tool_call> tags
+    let mut cursor = 0;
+    while let Some(rel_start) = trimmed[cursor..].find("<tool_call>") {
+        let abs_start = cursor + rel_start + 11;
+        let after = &trimmed[abs_start..];
+        let (inner, advance) = if let Some(end_rel) = after.find("</tool_call>") {
+            (after[..end_rel].trim(), abs_start + end_rel + 12)
         } else {
-            after_tick
+            (after.trim(), trimmed.len())
         };
-        if let Some(end_tick) = after_lang.find("```") {
-            let inner = after_lang[..end_tick].trim();
-            if let Ok(val) = serde_json::from_str::<Value>(inner) {
-                if let Some(call) = parse_single_tool_call_value(&val) {
-                    results.push(call);
-                    return results;
+        if let Ok(val) = serde_json::from_str::<Value>(inner) {
+            collect_tool_calls_from_value(&val, &mut results);
+        } else {
+            for val in extract_balanced_json_values(inner) {
+                collect_tool_calls_from_value(&val, &mut results);
+            }
+        }
+        cursor = advance;
+    }
+    if !results.is_empty() {
+        return results;
+    }
+
+    // 2. All ```json ... ``` code blocks
+    let mut fence_pos = 0;
+    while let Some(rel_open) = trimmed[fence_pos..].find("```") {
+        let after_open = fence_pos + rel_open + 3;
+        let rest = &trimmed[after_open..];
+        let Some(nl_rel) = rest.find('\n') else {
+            break;
+        };
+        let lang = rest[..nl_rel].trim().to_lowercase();
+        let body_start = after_open + nl_rel + 1;
+        let Some(close_rel) = trimmed[body_start..].find("```") else {
+            break;
+        };
+        let body = trimmed[body_start..body_start + close_rel].trim();
+        fence_pos = body_start + close_rel + 3;
+
+        if (lang.is_empty() || lang == "json" || lang == "tool_call")
+            && (body.starts_with('{') || body.starts_with('['))
+        {
+            if let Ok(val) = serde_json::from_str::<Value>(body) {
+                collect_tool_calls_from_value(&val, &mut results);
+            } else {
+                for val in extract_balanced_json_values(body) {
+                    collect_tool_calls_from_value(&val, &mut results);
                 }
             }
         }
     }
-
-    // 3. Direct JSON object: e.g. {"name": "read_file", ...}
-    if let Some(first_brace) = trimmed.find('{') {
-        if let Some(last_brace) = trimmed.rfind('}') {
-            if last_brace > first_brace {
-                let candidate = &trimmed[first_brace..=last_brace];
-                if let Ok(val) = serde_json::from_str::<Value>(candidate) {
-                    if let Some(call) = parse_single_tool_call_value(&val) {
-                        results.push(call);
-                        return results;
-                    }
-                }
-            }
-        }
+    if !results.is_empty() {
+        return results;
     }
 
-    // 4. Direct JSON array: [{"name": ...}]
-    if let Some(first_bracket) = trimmed.find('[') {
-        if let Some(last_bracket) = trimmed.rfind(']') {
-            if last_bracket > first_bracket {
-                let candidate = &trimmed[first_bracket..=last_bracket];
-                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(candidate) {
-                    for item in &arr {
-                        if let Some(call) = parse_single_tool_call_value(item) {
-                            results.push(call);
-                        }
-                    }
-                }
-            }
-        }
+    // 3. Direct or multi-object JSON anywhere in text
+    for val in extract_balanced_json_values(trimmed) {
+        collect_tool_calls_from_value(&val, &mut results);
     }
 
     results
+}
+
+fn is_actionable_build_or_edit_prompt(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    let trimmed = lower.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed,
+            "hi" | "hello" | "hey" | "thanks" | "thank you" | "good morning" | "good evening"
+        )
+    {
+        return false;
+    }
+    const VERBS: &[&str] = &[
+        "create", "build", "make", "add", "update", "edit", "modify", "change", "fix",
+        "refactor", "style", "css", "html", "component", "landing page", "page", "app",
+        "website", "script", "write", "implement", "scaffold", "delete", "remove", "rename",
+        "run", "test", "verify", "check", "lint", "install", "setup", "debug", "audit",
+    ];
+    VERBS.iter().any(|kw| lower.contains(kw))
+}
+
+fn requires_verification_prompt(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    ["verify", "verification", "check", "test", "build", "lint", "typecheck", "validate"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+fn infer_file_path_from_context(context: &str) -> Option<String> {
+    const EXTS: &[&str] = &[
+        ".html", ".htm", ".css", ".scss", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+        ".json", ".py", ".rs", ".toml", ".md", ".txt", ".sh", ".yml", ".yaml", ".sql",
+    ];
+    let mut best: Option<String> = None;
+    for raw_tok in context.split(|c: char| {
+        c.is_whitespace() || c == '`' || c == '"' || c == '\'' || c == '(' || c == ')' || c == ':'
+    }) {
+        let tok = raw_tok.trim_start_matches("./");
+        if tok.is_empty() || tok.starts_with("http") || tok.contains("..") {
+            continue;
+        }
+        let lower = tok.to_lowercase();
+        if EXTS.iter().any(|ext| lower.ends_with(ext)) {
+            best = Some(tok.to_string());
+        }
+    }
+    best
+}
+
+fn extract_actionable_tools_from_markdown(
+    markdown: &str,
+    active_file: Option<&str>,
+    existing_files: &[String],
+    prompt: &str,
+) -> Vec<(String, Value)> {
+    let mut actions: Vec<(String, Value)> = Vec::new();
+    let mut seen_paths: Vec<String> = Vec::new();
+    let mut discovered_css: Vec<String> = Vec::new();
+    let mut discovered_js: Vec<String> = Vec::new();
+    let mut terminal_cmds: Vec<String> = Vec::new();
+
+    let mut pos = 0;
+    let mut last_end = 0;
+    while let Some(rel_open) = markdown[pos..].find("```") {
+        let open_abs = pos + rel_open;
+        let after_open = open_abs + 3;
+        let rest = &markdown[after_open..];
+        let Some(nl_rel) = rest.find('\n') else {
+            break;
+        };
+        let lang = rest[..nl_rel].trim().to_lowercase();
+        let body_start = after_open + nl_rel + 1;
+        let Some(close_rel) = markdown[body_start..].find("```") else {
+            break;
+        };
+        let content = markdown[body_start..body_start + close_rel].trim_end();
+        let ctx_start = last_end.max(open_abs.saturating_sub(260));
+        let context_before = &markdown[ctx_start..open_abs];
+        pos = body_start + close_rel + 3;
+        last_end = pos;
+
+        if content.trim().is_empty() {
+            continue;
+        }
+
+        if matches!(lang.as_str(), "bash" | "sh" | "zsh" | "shell" | "powershell" | "cmd") {
+            for line in content.lines() {
+                let cmd = line.trim().trim_start_matches("$ ").trim();
+                let lower = cmd.to_lowercase();
+                if !cmd.is_empty()
+                    && !cmd.starts_with('#')
+                    && !lower.starts_with("open ")
+                    && !lower.starts_with("start ")
+                    && !lower.starts_with("cd ")
+                    && !lower.contains("rm -rf")
+                    && (lower.starts_with("npm ")
+                        || lower.starts_with("npx ")
+                        || lower.starts_with("node ")
+                        || lower.starts_with("python")
+                        || lower.starts_with("pytest")
+                        || lower.starts_with("cargo ")
+                        || lower.starts_with("git status")
+                        || lower.starts_with("ls")
+                        || lower.starts_with("dir"))
+                {
+                    terminal_cmds.push(cmd.to_string());
+                }
+            }
+            continue;
+        }
+
+        let mut target = infer_file_path_from_context(context_before);
+        if lang == "html" || lang == "htm" {
+            if target.is_none() {
+                target = if let Some(af) = active_file.filter(|f| f.to_lowercase().ends_with(".html") || f.to_lowercase().ends_with(".htm")) {
+                    Some(af.to_string())
+                } else {
+                    Some("index.html".to_string())
+                };
+            }
+            discovered_css.extend(extract_html_attr_paths(content, "<link", "href", &[".css"]));
+            discovered_js.extend(extract_html_attr_paths(content, "<script", "src", &[".js", ".mjs"]));
+        } else if lang == "css" || lang == "scss" {
+            if target.is_none() {
+                target = discovered_css
+                    .first()
+                    .cloned()
+                    .or_else(|| existing_files.iter().find(|f| f.to_lowercase().ends_with(".css")).cloned())
+                    .or_else(|| Some("styles.css".to_string()));
+            }
+        } else if lang == "js" || lang == "javascript" || lang == "mjs" {
+            if target.is_none() {
+                target = discovered_js.first().cloned().or_else(|| Some("app.js".to_string()));
+            }
+        }
+
+        let Some(raw_path) = target else {
+            continue;
+        };
+        let clean_path = raw_path.trim_start_matches('/').to_string();
+        let exists = existing_files.iter().any(|f| f == &clean_path);
+        let tool_name = if exists { "propose_file_edit" } else { "create_file" };
+        let summary = if exists {
+            format!("Update {clean_path}")
+        } else {
+            format!("Create {clean_path}")
+        };
+
+        if let Some(idx) = seen_paths.iter().position(|p| p == &clean_path) {
+            actions[idx] = (
+                tool_name.to_string(),
+                json!({ "path": clean_path, "content": content, "summary": summary }),
+            );
+        } else {
+            seen_paths.push(clean_path.clone());
+            actions.push((
+                tool_name.to_string(),
+                json!({ "path": clean_path, "content": content, "summary": summary }),
+            ));
+        }
+    }
+
+    let had_file_actions = !actions.is_empty();
+    for cmd in terminal_cmds.into_iter().take(2) {
+        actions.push((
+            "run_terminal".to_string(),
+            json!({ "command": cmd, "reason": "Run command from implementation plan" }),
+        ));
+    }
+
+    if had_file_actions && requires_verification_prompt(prompt) && !actions.iter().any(|(n, _)| n == "run_terminal") {
+        actions.push((
+            "verify_project".to_string(),
+            json!({ "reason": "Verify modified workspace files and assets" }),
+        ));
+    }
+
+    actions
 }
 
 fn run_ollama_native_chat(
@@ -1333,6 +1928,8 @@ fn run_ollama_native_chat(
     sampling: SamplingParams,
     system_prompt: &str,
     prompt: &str,
+    active_file: Option<&str>,
+    existing_files: &[String],
     history: Option<&[Value]>,
     auto_apply: bool,
     auto_run_terminal: bool,
@@ -1340,7 +1937,7 @@ fn run_ollama_native_chat(
 ) {
     send_sse(
         tx,
-        json!({ "type": "mode", "label": format!("Ollama Native Chat ({chosen_model})") }),
+        json!({ "type": "mode", "label": format!("Ollama Agent ({chosen_model})") }),
     );
 
     let mut tools = Vec::new();
@@ -1348,8 +1945,16 @@ fn run_ollama_native_chat(
         tools.push(json!({
             "type": "function",
             "function": {
+                "name": "list_files",
+                "description": "List all files currently in the active project workspace.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
                 "name": "read_file",
-                "description": "Read a file inside the open project workspace. Only call this when you need to read a specific file for the user request. Never call for greetings or conversational chit-chat.",
+                "description": "Read a file inside the open project workspace.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1362,8 +1967,38 @@ fn run_ollama_native_chat(
         tools.push(json!({
             "type": "function",
             "function": {
+                "name": "create_file",
+                "description": "Create a new file on disk with complete runnable code.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative file path" },
+                        "content": { "type": "string", "description": "Complete file content" },
+                        "summary": { "type": "string", "description": "Short summary" }
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "create_folder",
+                "description": "Create a new directory inside the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative directory path" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
                 "name": "propose_file_edit",
-                "description": "Propose or write complete updated content for a file in the workspace.",
+                "description": "Update an existing file in the workspace with complete updated content.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1375,12 +2010,25 @@ fn run_ollama_native_chat(
                 }
             }
         }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "verify_project",
+                "description": "Run project build/test checks or static HTML/CSS verification.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reason": { "type": "string", "description": "Verification purpose" }
+                    }
+                }
+            }
+        }));
     }
     tools.push(json!({
         "type": "function",
         "function": {
             "name": "run_terminal",
-            "description": "Run a shell/terminal command in the workspace directory (e.g. npm test, git status, ollama list).",
+            "description": "Run a shell/terminal command in the workspace directory.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1410,7 +2058,17 @@ fn run_ollama_native_chat(
     let endpoint = format!("{}/api/chat", effective_ollama_url.trim_end_matches('/'));
     let num_ctx = context_len.clamp(4096, 64000);
 
-    for _turn in 0..5 {
+    let actionable = is_actionable_build_or_edit_prompt(prompt);
+    let needs_verify = requires_verification_prompt(prompt);
+    let mut executed_tools_count = 0usize;
+    let mut mutated_files_count = 0usize;
+    let mut ran_command_count = 0usize;
+    let mut forced_correction_used = false;
+    let mut verify_nudge_used = false;
+    let mut best_candidate_markdown = String::new();
+
+    for _turn in 0..12 {
+        let stream_directly = !actionable || executed_tools_count > 0;
         let req_body = json!({
             "model": chosen_model,
             "stream": true,
@@ -1435,8 +2093,9 @@ fn run_ollama_native_chat(
 
         let mut full_content = String::new();
         let mut native_tool_calls: Vec<Value> = Vec::new();
-        let mut is_buffering_tool_call = false;
+        let mut is_buffering_tool_call = !stream_directly;
         let mut checked_tool_call_start = false;
+        let mut streamed_to_ui = false;
         let reader = BufReader::new(resp.into_reader());
 
         for line in reader.lines().map_while(Result::ok) {
@@ -1452,6 +2111,7 @@ fn run_ollama_native_chat(
                     for tc in tcs {
                         native_tool_calls.push(tc.clone());
                     }
+                    is_buffering_tool_call = true;
                 }
                 if let Some(txt) = msg.get("content").and_then(|v| v.as_str()) {
                     if !txt.is_empty() {
@@ -1471,7 +2131,8 @@ fn run_ollama_native_chat(
                             }
                         }
 
-                        if !is_buffering_tool_call {
+                        if stream_directly && !is_buffering_tool_call {
+                            streamed_to_ui = true;
                             send_sse(tx, json!({ "type": "text_delta", "delta": txt }));
                         }
                     }
@@ -1480,6 +2141,10 @@ fn run_ollama_native_chat(
             if chunk.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
                 break;
             }
+        }
+
+        if full_content.len() > best_candidate_markdown.len() {
+            best_candidate_markdown = full_content.clone();
         }
 
         let mut final_tool_calls: Vec<(String, Value)> = Vec::new();
@@ -1497,43 +2162,160 @@ fn run_ollama_native_chat(
                 .or_else(|| ntc.get("arguments"))
                 .cloned()
                 .unwrap_or(json!({}));
-            if !name.is_empty() {
+            if let Some(parsed) = parse_single_tool_call_value(&json!({ "name": name, "arguments": args })) {
+                final_tool_calls.push(parsed);
+            } else if !name.is_empty() {
                 final_tool_calls.push((name, args));
             }
         }
 
         if final_tool_calls.is_empty() {
-            let extracted = extract_tool_calls_from_text(&full_content);
-            if !extracted.is_empty() {
-                final_tool_calls = extracted;
+            final_tool_calls = extract_tool_calls_from_text(&full_content);
+        }
+
+        if !final_tool_calls.is_empty() {
+            let mut tool_results_for_model = Vec::new();
+            for (name, args) in &final_tool_calls {
+                match execute_agent_tool(root_opt, name, args, auto_apply, auto_run_terminal, tx) {
+                    Ok(outcome) => {
+                        executed_tools_count += 1;
+                        if outcome.mutated_file {
+                            mutated_files_count += 1;
+                        }
+                        if outcome.ran_command {
+                            ran_command_count += 1;
+                        }
+                        tool_results_for_model.push(json!({
+                            "role": "tool",
+                            "content": outcome.output
+                        }));
+                    }
+                    Err(e) => {
+                        tool_results_for_model.push(json!({
+                            "role": "tool",
+                            "content": format!("Error: {e}")
+                        }));
+                    }
+                }
             }
+            messages.push(json!({ "role": "assistant", "content": full_content }));
+            for tr in tool_results_for_model {
+                messages.push(tr);
+            }
+            continue;
         }
 
-        if is_buffering_tool_call && final_tool_calls.is_empty() && !full_content.is_empty() {
-            send_sse(tx, json!({ "type": "text_delta", "delta": full_content }));
+        if actionable && executed_tools_count == 0 && !forced_correction_used {
+            forced_correction_used = true;
+            messages.push(json!({ "role": "assistant", "content": full_content }));
+            messages.push(json!({
+                "role": "user",
+                "content": "STOP explaining steps to the user. You are an autonomous agent with active file and terminal tools. Execute file updates directly right now using `create_file`, `propose_file_edit`, `verify_project`, and `run_terminal` tool calls. Do not output step-by-step tutorials."
+            }));
+            continue;
         }
 
-        if final_tool_calls.is_empty() {
+        if actionable && executed_tools_count == 0 {
+            let current_files = if let Some(root) = root_opt {
+                let mut refreshed = Vec::new();
+                list_code_files(root, root, &mut refreshed);
+                refreshed
+            } else {
+                existing_files.to_vec()
+            };
+            let rescued = extract_actionable_tools_from_markdown(
+                &best_candidate_markdown,
+                active_file,
+                &current_files,
+                prompt,
+            );
+            if !rescued.is_empty() {
+                let mut rescue_logs = Vec::new();
+                for (name, args) in &rescued {
+                    let target_label = args
+                        .get("path")
+                        .or_else(|| args.get("command"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    match execute_agent_tool(root_opt, name, args, auto_apply, auto_run_terminal, tx) {
+                        Ok(outcome) => {
+                            executed_tools_count += 1;
+                            if outcome.mutated_file {
+                                mutated_files_count += 1;
+                            }
+                            if outcome.ran_command {
+                                ran_command_count += 1;
+                            }
+                            rescue_logs.push(format!("- {name}({target_label}): {}", outcome.output));
+                        }
+                        Err(e) => {
+                            rescue_logs.push(format!("- {name}({target_label}) error: {e}"));
+                        }
+                    }
+                }
+                messages.push(json!({ "role": "assistant", "content": best_candidate_markdown }));
+                messages.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "The following workspace actions were executed on disk:\n{}\n\nProvide a concise, factual summary of the files updated/created and verification outcome. Do not output full code blocks or tutorials.",
+                        rescue_logs.join("\n")
+                    )
+                }));
+                continue;
+            }
+
+            if !streamed_to_ui && !full_content.trim().is_empty() {
+                send_sse(tx, json!({ "type": "text_delta", "delta": full_content }));
+            }
             break;
         }
 
-        let mut tool_results_for_model = Vec::new();
-        for (name, args) in &final_tool_calls {
-            let out = execute_agent_tool(root_opt, name, args, auto_apply, auto_run_terminal, tx)
-                .unwrap_or_else(|e| format!("Error: {e}"));
-            tool_results_for_model.push(json!({
-                "role": "tool",
-                "content": out
-            }));
+        if needs_verify && mutated_files_count > 0 && ran_command_count == 0 {
+            if !verify_nudge_used {
+                verify_nudge_used = true;
+                messages.push(json!({ "role": "assistant", "content": full_content }));
+                messages.push(json!({
+                    "role": "user",
+                    "content": "Files were modified, but no verification check has been run yet. Call `verify_project` or `run_terminal` now to verify the changes."
+                }));
+                continue;
+            }
+            if let Ok(outcome) = execute_agent_tool(
+                root_opt,
+                "verify_project",
+                &json!({ "reason": "Autonomous post-edit verification" }),
+                auto_apply,
+                auto_run_terminal,
+                tx,
+            ) {
+                ran_command_count += 1;
+                send_sse(
+                    tx,
+                    json!({ "type": "text_delta", "delta": format!("\n\n**Verification Result**\n{}", outcome.output) }),
+                );
+            }
+            break;
         }
 
-        let assistant_msg = json!({
-            "role": "assistant",
-            "content": full_content
-        });
-        messages.push(assistant_msg);
-        for tr in tool_results_for_model {
-            messages.push(tr);
+        if !streamed_to_ui && !full_content.trim().is_empty() {
+            send_sse(tx, json!({ "type": "text_delta", "delta": full_content }));
+        }
+        break;
+    }
+
+    if actionable && needs_verify && mutated_files_count > 0 && ran_command_count == 0 {
+        if let Ok(outcome) = execute_agent_tool(
+            root_opt,
+            "verify_project",
+            &json!({ "reason": "Final autonomous verification" }),
+            auto_apply,
+            auto_run_terminal,
+            tx,
+        ) {
+            send_sse(
+                tx,
+                json!({ "type": "text_delta", "delta": format!("\n\n**Verification Result**\n{}", outcome.output) }),
+            );
         }
     }
 }
@@ -1671,11 +2453,25 @@ fn run_agent_stream(
         file_list.truncate(40);
     }
 
+    let mut active_preview = String::new();
+    if let (Some(root), Some(af)) = (root_opt.as_deref(), active_file.as_deref()) {
+        if let Ok(full) = resolve_confined_path(root, af) {
+            if let Ok(raw) = fs::read_to_string(full) {
+                active_preview = raw.chars().take(4000).collect();
+            }
+        }
+    }
+
     let augmented_prompt = [
         active_file
             .as_ref()
             .map(|f| format!("Active file in editor: {f}"))
             .unwrap_or_default(),
+        if active_preview.is_empty() {
+            String::new()
+        } else {
+            format!("Active file content:\n```\n{active_preview}\n```")
+        },
         if rag_context.is_empty() {
             String::new()
         } else {
@@ -1688,17 +2484,25 @@ fn run_agent_stream(
     .collect::<Vec<_>>()
     .join("\n\n");
 
-    if try_official_claude_cli(
-        root_opt.as_deref(),
-        &effective_ollama_url,
-        &chosen_model,
-        context_len,
-        sampling,
-        &augmented_prompt,
-        auto_apply,
-        auto_run_terminal,
-        &tx,
-    ) {
+    let is_compact_model = chosen_model.to_lowercase().contains(":3b")
+        || chosen_model.to_lowercase().contains("-3b")
+        || chosen_model.to_lowercase().contains(":1b")
+        || chosen_model.to_lowercase().contains(":7b")
+        || context_len <= 8192;
+
+    if !is_compact_model
+        && try_official_claude_cli(
+            root_opt.as_deref(),
+            &effective_ollama_url,
+            &chosen_model,
+            context_len,
+            sampling,
+            &augmented_prompt,
+            auto_apply,
+            auto_run_terminal,
+            &tx,
+        )
+    {
         send_sse(&tx, json!({ "type": "done" }));
         return;
     }
@@ -1715,12 +2519,17 @@ fn run_agent_stream(
     };
 
     let system_prompt = format!(
-        "You are ForgeCode Local, an offline software development assistant.\n{}\n{}\n{}\n\nRULES:\n1. GREETINGS & CASUAL CHAT: If the user says 'hello', 'hi', 'how are you', or asks a general question, reply directly with friendly, helpful plain text. DO NOT invoke any tools for greetings or general conversation.\n2. TOOL USAGE: Only invoke a tool when the user's task specifically requires reading, modifying, or executing files in the workspace.\n3. NO GUESSING: Do not assume or guess filenames like 'README.md' unless they appear in the Project files list above or the user explicitly asks for them.\n4. FORMAT: Never output raw JSON tool calls (like '{{\"name\": ...}}') in your message text. Always invoke tools properly.",
+        "You are ForgeCode Agent, an autonomous software development agent executing locally on the user's PC.\n{}\n{}\n{}\n{}\n\nCRITICAL AUTONOMOUS RULES:\n1. NEVER output 'you can follow these steps', 'Step 1:', or code tutorials for the user to copy-paste. ALWAYS invoke tools (`create_file`, `propose_file_edit`, `read_file`, `verify_project`, `run_terminal`) directly on disk.\n2. To update an existing file like index.html, call `propose_file_edit` with the full updated file content. To create new files like styles.css, call `create_file`.\n3. When asked to verify or test changes, invoke `verify_project` or `run_terminal` AFTER editing files.\n4. If native function calling is unavailable, emit `<tool_call>{{\"name\": \"create_file\", \"arguments\": {{\"path\": \"styles.css\", \"content\": \"...\"}}}}</tool_call>`.\n5. Only reply in plain text for greetings or purely conceptual non-code questions.",
         workspace_line,
         active_file
             .as_ref()
             .map(|f| format!("Active editor file: {f}"))
             .unwrap_or_default(),
+        if active_preview.is_empty() {
+            String::new()
+        } else {
+            format!("Current content of active file:\n```\n{active_preview}\n```")
+        },
         if rag_context.is_empty() {
             String::new()
         } else {
@@ -1736,6 +2545,8 @@ fn run_agent_stream(
         sampling,
         &system_prompt,
         &prompt,
+        active_file.as_deref(),
+        &file_list,
         history.map(|v| v.as_slice()),
         auto_apply,
         auto_run_terminal,
