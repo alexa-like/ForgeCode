@@ -24,16 +24,6 @@ export interface OpenTab {
   language: string;
 }
 
-export interface DiffProposal {
-  id: string;
-  filePath: string;
-  originalContent: string;
-  proposedContent: string;
-  summary: string;
-  status: 'pending' | 'applied' | 'rejected';
-  createdAt: number;
-}
-
 export interface VectorChunkHit {
   id: string;
   filePath: string;
@@ -66,7 +56,17 @@ export interface OllamaStatus {
   models: OllamaModelInfo[];
   embeddingModels: string[];
   recommendedContextLength: number;
+  anthropicApiSupported?: boolean;
   error?: string;
+}
+
+export interface AgentGateFeedback {
+  terminal: Array<{
+    command: string;
+    status: 'pending' | 'executed' | 'rejected';
+    exitCode?: number | null;
+    outputSummary?: string;
+  }>;
 }
 
 export interface OllamaSamplingConfig {
@@ -95,7 +95,6 @@ export interface AgentMessage {
   streamStartedAt?: number;
   toolTraces?: AgentToolTrace[];
   ragHits?: VectorChunkHit[];
-  proposedDiffIds?: string[];
   proposedTerminalIds?: string[];
 }
 
@@ -157,5 +156,6 @@ export interface TerminalEntry {
   exitCode: number | null;
   durationMs: number;
   timestamp: number;
+  running?: boolean;
 }
 

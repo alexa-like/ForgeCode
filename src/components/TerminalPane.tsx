@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, CornerDownLeft, Loader2, Play, Terminal, Trash2, X } from 'lucide-react';
+import { Check, CornerDownLeft, Loader2, Play, Square, Terminal, Trash2, X } from 'lucide-react';
 import type { TerminalCommandProposal, TerminalEntry } from '../types/ide';
 
 interface TerminalPaneProps {
@@ -8,6 +8,7 @@ interface TerminalPaneProps {
   entries: TerminalEntry[];
   isRunning: boolean;
   onRunCommand: (command: string, proposalId?: string) => Promise<void> | void;
+  onStopCommand?: () => void;
   onRejectProposal: (id: string) => void;
   onClearHistory: () => void;
 }
@@ -25,6 +26,7 @@ export function TerminalPane({
   entries,
   isRunning,
   onRunCommand,
+  onStopCommand,
   onRejectProposal,
   onClearHistory,
 }: TerminalPaneProps) {
@@ -230,13 +232,20 @@ export function TerminalPane({
                   <span className="font-mono font-semibold text-[var(--fc-text)] break-all">
                     $ {entry.command}
                   </span>
-                  <span
-                    className={`font-mono text-[11px] tabular-nums shrink-0 ${
-                      entry.exitCode === 0 ? 'text-emerald-400' : 'text-red-400'
-                    }`}
-                  >
-                    exit {entry.exitCode ?? '?'} · {entry.durationMs} ms
-                  </span>
+                  {entry.running ? (
+                    <span className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums shrink-0 text-[var(--fc-accent)]">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      Running...
+                    </span>
+                  ) : (
+                    <span
+                      className={`font-mono text-[11px] tabular-nums shrink-0 ${
+                        entry.exitCode === 0 ? 'text-emerald-400' : 'text-red-400'
+                      }`}
+                    >
+                      exit {entry.exitCode ?? '?'} · {entry.durationMs} ms
+                    </span>
+                  )}
                 </div>
 
                 <div className="p-4 font-mono text-xs space-y-2 max-h-80 overflow-auto">
@@ -251,7 +260,9 @@ export function TerminalPane({
                     </pre>
                   ) : null}
                   {!entry.stdout && !entry.stderr && (
-                    <p className="text-[var(--fc-muted)]">(completed with no console output)</p>
+                    <p className="text-[var(--fc-muted)]">
+                      {entry.running ? 'Streaming command output...' : '(completed with no console output)'}
+                    </p>
                   )}
                 </div>
               </article>
@@ -276,23 +287,34 @@ export function TerminalPane({
           placeholder="Run command in workspace (e.g. node calculator.js, npm test, ollama list)..."
           className="flex-1 px-3 py-2 rounded-lg bg-[var(--fc-canvas)] border border-[var(--fc-border)] font-mono text-xs text-[var(--fc-text)] focus:outline-none focus:border-[var(--fc-accent)]"
         />
-        <button
-          type="submit"
-          disabled={!commandInput.trim() || isRunning}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] text-xs font-semibold disabled:opacity-40 shrink-0 whitespace-nowrap"
-        >
-          {isRunning ? (
-            <>
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              Running
-            </>
-          ) : (
-            <>
-              <CornerDownLeft className="w-3.5 h-3.5" />
-              Run
-            </>
-          )}
-        </button>
+        {isRunning && onStopCommand ? (
+          <button
+            type="button"
+            onClick={onStopCommand}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-red-500/40 bg-red-500/10 text-red-400 hover:bg-red-500/20 text-xs font-semibold shrink-0 whitespace-nowrap transition-colors"
+          >
+            <Square className="w-3.5 h-3.5 fill-current" />
+            Stop
+          </button>
+        ) : (
+          <button
+            type="submit"
+            disabled={!commandInput.trim() || isRunning}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] text-xs font-semibold disabled:opacity-40 shrink-0 whitespace-nowrap"
+          >
+            {isRunning ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                Running
+              </>
+            ) : (
+              <>
+                <CornerDownLeft className="w-3.5 h-3.5" />
+                Run
+              </>
+            )}
+          </button>
+        )}
       </form>
     </div>
   );

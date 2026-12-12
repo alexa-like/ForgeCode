@@ -3,7 +3,6 @@ import { Download, Palette, X } from 'lucide-react';
 import { apiFetch, initApiBridge } from './lib/api';
 import { AgentPanel } from './components/AgentPanel';
 import { CodeEditorPane } from './components/CodeEditorPane';
-import { DiffReviewerPane } from './components/DiffReviewerPane';
 import { FileSidebar } from './components/FileSidebar';
 import { LivePreviewPane } from './components/LivePreviewPane';
 import { TerminalPane } from './components/TerminalPane';
@@ -11,9 +10,9 @@ import { ThemeCustomizerDrawer } from './components/ThemeCustomizerDrawer';
 import { VectorIndexPane } from './components/VectorIndexPane';
 import { applyThemeToRoot, BUILTIN_THEME_PRESETS } from './themes/presets';
 import type {
+  AgentGateFeedback,
   AgentMessage,
   AppUpdateInfo,
-  DiffProposal,
   FileNode,
   OllamaSamplingConfig,
   OllamaStatus,
@@ -27,7 +26,7 @@ import type {
   WorkspaceInfo,
 } from './types/ide';
 
-type CenterView = 'editor' | 'diffs' | 'terminal' | 'preview' | 'vector';
+type CenterView = 'editor' | 'terminal' | 'preview' | 'vector';
 
 const STORAGE_THEME_KEY = 'forgecode-active-theme';
 const STORAGE_CUSTOM_THEMES_KEY = 'forgecode-custom-themes';
@@ -48,20 +47,17 @@ interface SavedAgentSettings {
   contextLength: number;
   sampling: OllamaSamplingConfig;
   useVectorRag: boolean;
-  autoApplyEdits: boolean;
   autoRunTerminal: boolean;
 }
 
 interface SavedSessionState {
   messages: AgentMessage[];
-  diffProposals: DiffProposal[];
   terminalHistory: TerminalEntry[];
 }
 
 function loadSavedSession(): SavedSessionState {
   const empty: SavedSessionState = {
     messages: [],
-    diffProposals: [],
     terminalHistory: [],
   };
   try {
@@ -70,7 +66,6 @@ function loadSavedSession(): SavedSessionState {
     const parsed = JSON.parse(raw) as Partial<SavedSessionState>;
     return {
       messages: Array.isArray(parsed.messages) ? parsed.messages.slice(-40) : [],
-      diffProposals: Array.isArray(parsed.diffProposals) ? parsed.diffProposals.slice(0, 30) : [],
       terminalHistory: Array.isArray(parsed.terminalHistory) ? parsed.terminalHistory.slice(0, 40) : [],
     };
   } catch {
@@ -86,7 +81,6 @@ function loadSavedAgentSettings(): SavedAgentSettings {
     contextLength: 16384,
     sampling: DEFAULT_SAMPLING,
     useVectorRag: true,
-    autoApplyEdits: false,
     autoRunTerminal: false,
   };
   try {
@@ -113,7 +107,6 @@ function loadSavedAgentSettings(): SavedAgentSettings {
             : DEFAULT_SAMPLING.repeatPenalty,
       },
       useVectorRag: typeof parsed.useVectorRag === 'boolean' ? parsed.useVectorRag : defaults.useVectorRag,
-      autoApplyEdits: typeof parsed.autoApplyEdits === 'boolean' ? parsed.autoApplyEdits : defaults.autoApplyEdits,
       autoRunTerminal: typeof parsed.autoRunTerminal === 'boolean' ? parsed.autoRunTerminal : defaults.autoRunTerminal,
     };
   } catch {
@@ -174,8 +167,6 @@ export default function App() {
   openTabsRef.current = openTabs;
   const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
   const [highlightLine, setHighlightLine] = useState<number | null>(null);
-
-  const [diffProposals, setDiffProposals] = useState<DiffProposal[]>(savedSession.diffProposals);
   const [previewRevision, setPreviewRevision] = useState<number>(1);
 
   const [ollamaUrl, setOllamaUrl] = useState<string>(savedAgent.ollamaUrl);
@@ -201,7 +192,6 @@ export default function App() {
   const [isIndexing, setIsIndexing] = useState<boolean>(false);
 
   const [useVectorRag, setUseVectorRag] = useState<boolean>(savedAgent.useVectorRag);
-  const [autoApplyEdits, setAutoApplyEdits] = useState<boolean>(savedAgent.autoApplyEdits);
   const [autoRunTerminal, setAutoRunTerminal] = useState<boolean>(savedAgent.autoRunTerminal);
   const [contextLength, setContextLength] = useState<number>(savedAgent.contextLength);
   const [sampling, setSampling] = useState<OllamaSamplingConfig>(savedAgent.sampling);
@@ -210,6 +200,7 @@ export default function App() {
   const [terminalProposals, setTerminalProposals] = useState<TerminalCommandProposal[]>([]);
   const [terminalHistory, setTerminalHistory] = useState<TerminalEntry[]>(savedSession.terminalHistory);
   const [isRunningCommand, setIsRunningCommand] = useState<boolean>(false);
+  const terminalAbortRef = useRef<AbortController | null>(null);
   const [messages, setMessages] = useState<AgentMessage[]>(savedSession.messages);
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
   const streamAbortRef = useRef<AbortController | null>(null);
@@ -279,6 +270,7 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      terminalAbortRef.current?.abort();
       if (rafFlushRef.current !== null) {
         cancelAnimationFrame(rafFlushRef.current);
       }
@@ -306,28 +298,26 @@ export default function App() {
         contextLength,
         sampling,
         useVectorRag,
-        autoApplyEdits,
         autoRunTerminal,
       };
       localStorage.setItem(STORAGE_AGENT_SETTINGS_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota issues
     }
-  }, [ollamaUrl, selectedModel, embeddingModel, contextLength, sampling, useVectorRag, autoApplyEdits, autoRunTerminal]);
+  }, [ollamaUrl, selectedModel, embeddingModel, contextLength, sampling, useVectorRag, autoRunTerminal]);
 
   useEffect(() => {
     if (isStreaming) return;
     try {
       const payload: SavedSessionState = {
         messages: messages.slice(-40),
-        diffProposals: diffProposals.slice(0, 30),
         terminalHistory: terminalHistory.slice(0, 40),
       };
       localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota issues
     }
-  }, [messages, diffProposals, terminalHistory, isStreaming]);
+  }, [messages, terminalHistory, isStreaming]);
 
   const openFile = useCallback(async (relPath: string, targetLine?: number) => {
     setHighlightLine(targetLine ?? null);
@@ -582,7 +572,6 @@ export default function App() {
       setFileTree(data.tree);
       setOpenTabs([]);
       setActiveTabPath(null);
-      setDiffProposals([]);
       setTerminalProposals([]);
       setPreviewRevision((r) => r + 1);
       try {
@@ -705,84 +694,168 @@ export default function App() {
     }
   };
 
-  const handleApplyProposal = async (id: string) => {
-    const proposal = diffProposals.find((p) => p.id === id);
-    if (!proposal || proposal.status !== 'pending') return;
-
-    try {
-      const res = await apiFetch('/api/workspace/file', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          path: proposal.filePath,
-          content: proposal.proposedContent,
-        }),
-      });
-      const data = (await res.json()) as { tree?: FileNode[]; error?: string };
-      if (!res.ok) {
-        showToast(data.error || 'Failed to apply diff.');
-        return;
-      }
-      if (data.tree) setFileTree(data.tree);
-      setDiffProposals((prev) =>
-        prev.map((p) => (p.id === id ? { ...p, status: 'applied' } : p)),
-      );
-      setOpenTabs((prev) =>
-        prev.map((t) =>
-          t.path === proposal.filePath
-            ? {
-                ...t,
-                content: proposal.proposedContent,
-                savedContent: proposal.proposedContent,
-              }
-            : t,
-        ),
-      );
-      setPreviewRevision((r) => r + 1);
-      showToast(`Applied edit to ${proposal.filePath}`);
-    } catch {
-      showToast('Failed to apply edit.');
-    }
-  };
-
-  const handleRejectProposal = (id: string) => {
-    setDiffProposals((prev) =>
-      prev.map((p) => (p.id === id ? { ...p, status: 'rejected' } : p)),
-    );
-  };
+  const handleStopTerminalCommand = useCallback(() => {
+    terminalAbortRef.current?.abort();
+  }, []);
 
   const handleRunTerminalCommand = async (command: string, proposalId?: string) => {
-    if (!command.trim() || isRunningCommand) return;
+    const trimmedCmd = command.trim();
+    if (!trimmedCmd || isRunningCommand) return;
+
+    const entryId = `term-${Date.now()}`;
+    const abortController = new AbortController();
+    terminalAbortRef.current = abortController;
     setIsRunningCommand(true);
+
+    let cwdVal = workspaceInfoRef.current.rootPath;
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let finalExitCode: number | null = null;
+    let finalDurationMs = 0;
+
+    setTerminalHistory((prev) => [
+      {
+        id: entryId,
+        command: trimmedCmd,
+        cwd: cwdVal,
+        stdout: '',
+        stderr: '',
+        exitCode: null,
+        durationMs: 0,
+        timestamp: Date.now(),
+        running: true,
+      },
+      ...prev,
+    ]);
+
+    const syncEntry = (running: boolean) => {
+      setTerminalHistory((prev) =>
+        prev.map((item) =>
+          item.id === entryId
+            ? {
+                ...item,
+                cwd: cwdVal,
+                stdout: stdoutBuf,
+                stderr: stderrBuf,
+                exitCode: finalExitCode,
+                durationMs: finalDurationMs,
+                running,
+              }
+            : item,
+        ),
+      );
+    };
+
     try {
-      const res = await apiFetch('/api/terminal/run', {
+      const res = await apiFetch('/api/terminal/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ command }),
+        body: JSON.stringify({ command: trimmedCmd }),
+        signal: abortController.signal,
       });
-      const data = (await res.json()) as {
-        stdout?: string;
-        stderr?: string;
-        exitCode?: number | null;
-        durationMs?: number;
-        cwd?: string;
-        error?: string;
-      };
-      if (!res.ok) {
-        showToast(data.error || 'Terminal command failed.');
+
+      const contentType = res.headers.get('content-type') || '';
+
+      if (res.status === 404) {
+        const fallbackRes = await apiFetch('/api/terminal/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command: trimmedCmd }),
+          signal: abortController.signal,
+        });
+        const data = (await fallbackRes.json()) as {
+          stdout?: string;
+          stderr?: string;
+          exitCode?: number | null;
+          durationMs?: number;
+          cwd?: string;
+          error?: string;
+        };
+        if (!fallbackRes.ok) {
+          stderrBuf = data.error || 'Terminal command failed.';
+          finalExitCode = 1;
+          syncEntry(false);
+          showToast(stderrBuf);
+          return;
+        }
+        cwdVal = data.cwd || cwdVal;
+        stdoutBuf = data.stdout || '';
+        stderrBuf = data.stderr || '';
+        finalExitCode = data.exitCode ?? null;
+        finalDurationMs = data.durationMs || 0;
+        syncEntry(false);
+      } else if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        stderrBuf = data.error || 'Terminal command failed.';
+        finalExitCode = 1;
+        syncEntry(false);
+        showToast(stderrBuf);
         return;
+      } else if (contentType.includes('text/event-stream') && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const frames = buffer.split(/\r?\n\r?\n/);
+          buffer = frames.pop() || '';
+
+          for (const frame of frames) {
+            const line = frame.trim();
+            if (!line.startsWith('data:')) continue;
+            const jsonStr = line.slice(5).trim();
+            if (!jsonStr) continue;
+            try {
+              const ev = JSON.parse(jsonStr) as {
+                type: string;
+                cwd?: string;
+                chunk?: string;
+                exitCode?: number | null;
+                durationMs?: number;
+                message?: string;
+              };
+              if (ev.type === 'start' && ev.cwd) {
+                cwdVal = ev.cwd;
+                syncEntry(true);
+              } else if (ev.type === 'stdout' && ev.chunk) {
+                stdoutBuf += ev.chunk;
+                syncEntry(true);
+              } else if (ev.type === 'stderr' && ev.chunk) {
+                stderrBuf += ev.chunk;
+                syncEntry(true);
+              } else if (ev.type === 'error' && ev.message) {
+                stderrBuf = stderrBuf ? `${stderrBuf}\n${ev.message}` : ev.message;
+                syncEntry(true);
+              } else if (ev.type === 'exit') {
+                finalExitCode = ev.exitCode ?? null;
+                finalDurationMs = ev.durationMs || 0;
+                syncEntry(false);
+              }
+            } catch {
+              // Skip malformed SSE frame
+            }
+          }
+        }
+        syncEntry(false);
+      } else {
+        const data = (await res.json()) as {
+          stdout?: string;
+          stderr?: string;
+          exitCode?: number | null;
+          durationMs?: number;
+          cwd?: string;
+        };
+        cwdVal = data.cwd || cwdVal;
+        stdoutBuf = data.stdout || '';
+        stderrBuf = data.stderr || '';
+        finalExitCode = data.exitCode ?? null;
+        finalDurationMs = data.durationMs || 0;
+        syncEntry(false);
       }
-      const entry: TerminalEntry = {
-        id: `term-${Date.now()}`,
-        command,
-        cwd: data.cwd || workspaceInfo.rootPath,
-        stdout: data.stdout || '',
-        stderr: data.stderr || '',
-        exitCode: data.exitCode ?? null,
-        durationMs: data.durationMs || 0,
-        timestamp: Date.now(),
-      };
-      setTerminalHistory((prev) => [entry, ...prev]);
 
       if (proposalId) {
         setTerminalProposals((prev) =>
@@ -791,9 +864,9 @@ export default function App() {
               ? {
                   ...p,
                   status: 'executed',
-                  stdout: entry.stdout,
-                  stderr: entry.stderr,
-                  exitCode: entry.exitCode,
+                  stdout: stdoutBuf,
+                  stderr: stderrBuf,
+                  exitCode: finalExitCode,
                 }
               : p,
           ),
@@ -802,9 +875,36 @@ export default function App() {
 
       setPreviewRevision((r) => r + 1);
       loadWorkspace();
-    } catch {
-      showToast('Failed to execute command in PC Terminal.');
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') {
+        if (!stderrBuf.includes('[Process stopped by user]')) {
+          stderrBuf = stderrBuf ? `${stderrBuf}\n[Process stopped by user]` : '[Process stopped by user]';
+        }
+        finalExitCode = 130;
+        syncEntry(false);
+        if (proposalId) {
+          setTerminalProposals((prev) =>
+            prev.map((p) =>
+              p.id === proposalId
+                ? {
+                    ...p,
+                    status: 'executed',
+                    stdout: stdoutBuf,
+                    stderr: stderrBuf,
+                    exitCode: 130,
+                  }
+                : p,
+            ),
+          );
+        }
+      } else {
+        stderrBuf = stderrBuf || 'Failed to execute command in PC Terminal.';
+        finalExitCode = 1;
+        syncEntry(false);
+        showToast('Failed to execute command in PC Terminal.');
+      }
     } finally {
+      terminalAbortRef.current = null;
       setIsRunningCommand(false);
     }
   };
@@ -813,6 +913,23 @@ export default function App() {
     setTerminalProposals((prev) =>
       prev.map((p) => (p.id === id ? { ...p, status: 'rejected' } : p)),
     );
+  };
+
+  const handleApproveTerminalProposal = (id: string) => {
+    const proposal = terminalProposals.find((p) => p.id === id && p.status === 'pending');
+    if (!proposal) return;
+    handleRunTerminalCommand(proposal.command, proposal.id);
+  };
+
+  const handleAlwaysAllowTerminal = (proposalId?: string) => {
+    setAutoRunTerminal(true);
+    showToast('Terminal permission set to Always Allow.');
+    if (proposalId) {
+      const target = terminalProposals.find((p) => p.id === proposalId && p.status === 'pending');
+      if (target) {
+        handleRunTerminalCommand(target.command, target.id);
+      }
+    }
   };
 
   const handleSendPrompt = async (prompt: string) => {
@@ -857,6 +974,36 @@ export default function App() {
       .slice(-10)
       .map((m) => ({ role: m.role, content: m.content }));
 
+    const seenCommands = new Set<string>();
+    const terminalFeedback: AgentGateFeedback['terminal'] = [];
+    for (const p of terminalProposals.slice(0, 6)) {
+      seenCommands.add(p.command);
+      const combinedOut = [p.stdout, p.stderr].filter(Boolean).join('\n').trim();
+      terminalFeedback.push({
+        command: p.command,
+        status: p.status,
+        exitCode: p.exitCode ?? null,
+        outputSummary: combinedOut ? combinedOut.slice(-400) : undefined,
+      });
+    }
+    for (const entry of terminalHistory.slice(0, 4)) {
+      if (entry.running || seenCommands.has(entry.command)) continue;
+      seenCommands.add(entry.command);
+      const combinedOut = [entry.stdout, entry.stderr].filter(Boolean).join('\n').trim();
+      terminalFeedback.push({
+        command: entry.command,
+        status: 'executed',
+        exitCode: entry.exitCode,
+        outputSummary: combinedOut ? combinedOut.slice(-400) : undefined,
+      });
+    }
+    const gateFeedback: AgentGateFeedback | undefined =
+      terminalFeedback.length > 0
+        ? {
+            terminal: terminalFeedback.slice(0, 8),
+          }
+        : undefined;
+
     try {
       const res = await apiFetch('/api/agent/stream', {
         method: 'POST',
@@ -872,9 +1019,9 @@ export default function App() {
           topP: sampling.topP,
           repeatPenalty: sampling.repeatPenalty,
           useVectorRag,
-          autoApplyEdits,
           autoRunTerminal,
           activeFilePath: activeTabPath,
+          gateFeedback,
         }),
         signal: abortController.signal,
       });
@@ -907,9 +1054,11 @@ export default function App() {
               label?: string;
               delta?: string;
               message?: string;
+              filePath?: string;
+              content?: string;
               hits?: VectorChunkHit[];
               trace?: NonNullable<AgentMessage['toolTraces']>[number];
-              proposal?: DiffProposal | TerminalCommandProposal;
+              proposal?: TerminalCommandProposal;
             };
 
             if (ev.type === 'text_delta' && ev.delta) {
@@ -957,35 +1106,22 @@ export default function App() {
                   return { ...m, toolTraces: nextTraces };
                 }),
               );
-            } else if (ev.type === 'diff_proposal' && ev.proposal) {
-              const proposal = ev.proposal as DiffProposal;
-              setDiffProposals((prev) => [proposal, ...prev]);
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantMsgId
+            } else if (ev.type === 'file_applied' && ev.filePath) {
+              const appliedPath = ev.filePath;
+              const appliedContent = ev.content ?? '';
+              setOpenTabs((prev) =>
+                prev.map((t) =>
+                  t.path === appliedPath
                     ? {
-                        ...m,
-                        proposedDiffIds: [...(m.proposedDiffIds || []), proposal.id],
+                        ...t,
+                        content: appliedContent,
+                        savedContent: appliedContent,
                       }
-                    : m,
+                    : t,
                 ),
               );
-
-              if (proposal.status === 'applied') {
-                setOpenTabs((prev) =>
-                  prev.map((t) =>
-                    t.path === proposal.filePath
-                      ? {
-                          ...t,
-                          content: proposal.proposedContent,
-                          savedContent: proposal.proposedContent,
-                        }
-                      : t,
-                  ),
-                );
-                setPreviewRevision((r) => r + 1);
-                loadWorkspace();
-              }
+              setPreviewRevision((r) => r + 1);
+              loadWorkspace();
             } else if (ev.type === 'workspace_updated') {
               const info = (ev as unknown as { info?: WorkspaceInfo }).info;
               const tree = (ev as unknown as { tree?: FileNode[] }).tree;
@@ -1079,13 +1215,12 @@ export default function App() {
   const handleClearSession = () => {
     if (isStreaming) return;
     setMessages([]);
-    setDiffProposals([]);
     try {
       localStorage.removeItem(STORAGE_SESSION_KEY);
     } catch {
       // Ignore
     }
-    showToast('Cleared agent conversation and diff history.');
+    showToast('Cleared agent conversation history.');
   };
 
   const handleSaveCustomTheme = (name: string) => {
@@ -1117,7 +1252,6 @@ export default function App() {
     showToast(`Imported theme "${imported.name}"`);
   };
 
-  const pendingDiffCount = diffProposals.filter((p) => p.status === 'pending').length;
   const pendingTerminalCount = terminalProposals.filter((p) => p.status === 'pending').length;
   const allPresets = [...BUILTIN_THEME_PRESETS, ...customThemes];
 
@@ -1133,10 +1267,6 @@ export default function App() {
           {(
             [
               { id: 'editor', label: 'Code Editor' },
-              {
-                id: 'diffs',
-                label: pendingDiffCount > 0 ? `Diff Review (${pendingDiffCount})` : 'Diff Review',
-              },
               {
                 id: 'terminal',
                 label:
@@ -1275,14 +1405,6 @@ export default function App() {
             />
           )}
 
-          {centerView === 'diffs' && (
-            <DiffReviewerPane
-              proposals={diffProposals}
-              onApplyProposal={handleApplyProposal}
-              onRejectProposal={handleRejectProposal}
-            />
-          )}
-
           {centerView === 'terminal' && (
             <TerminalPane
               workspaceRoot={workspaceInfo.rootPath}
@@ -1290,6 +1412,7 @@ export default function App() {
               entries={terminalHistory}
               isRunning={isRunningCommand}
               onRunCommand={handleRunTerminalCommand}
+              onStopCommand={handleStopTerminalCommand}
               onRejectProposal={handleRejectTerminalProposal}
               onClearHistory={() => setTerminalHistory([])}
             />
@@ -1340,20 +1463,20 @@ export default function App() {
           }
           useVectorRag={useVectorRag}
           onToggleVectorRag={() => setUseVectorRag((v) => !v)}
-          autoApplyEdits={autoApplyEdits}
-          onToggleAutoApplyEdits={() => setAutoApplyEdits((v) => !v)}
           autoRunTerminal={autoRunTerminal}
           onToggleAutoRunTerminal={() => setAutoRunTerminal((v) => !v)}
           activeFilePath={activeTabPath}
           messages={messages}
           isStreaming={isStreaming}
-          pendingDiffCount={pendingDiffCount}
+          terminalProposals={terminalProposals}
           pendingTerminalCount={pendingTerminalCount}
+          onApproveTerminalProposal={handleApproveTerminalProposal}
+          onRejectTerminalProposal={handleRejectTerminalProposal}
+          onAlwaysAllowTerminal={handleAlwaysAllowTerminal}
           onRefreshOllama={() => refreshOllama(ollamaUrl)}
           onSendPrompt={handleSendPrompt}
           onStopStream={handleStopStream}
           onClearChat={handleClearSession}
-          onOpenDiffView={() => setCenterView('diffs')}
           onOpenTerminalView={() => setCenterView('terminal')}
           onRunTerminalCommand={(cmd) => {
             handleRunTerminalCommand(cmd);

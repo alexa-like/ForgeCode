@@ -9,7 +9,6 @@ import {
   Copy,
   Cpu,
   Database,
-  FileDiff,
   Layers,
   Play,
   RefreshCw,
@@ -23,7 +22,12 @@ import {
   Wrench,
   Zap,
 } from 'lucide-react';
-import type { AgentMessage, OllamaSamplingConfig, OllamaStatus } from '../types/ide';
+import type {
+  AgentMessage,
+  OllamaSamplingConfig,
+  OllamaStatus,
+  TerminalCommandProposal,
+} from '../types/ide';
 
 interface AgentPanelProps {
   ollamaUrl: string;
@@ -43,20 +47,20 @@ interface AgentPanelProps {
   onWarmupModel: () => void;
   useVectorRag: boolean;
   onToggleVectorRag: () => void;
-  autoApplyEdits: boolean;
-  onToggleAutoApplyEdits: () => void;
   autoRunTerminal: boolean;
   onToggleAutoRunTerminal: () => void;
   activeFilePath: string | null;
   messages: AgentMessage[];
   isStreaming: boolean;
-  pendingDiffCount: number;
+  terminalProposals: TerminalCommandProposal[];
   pendingTerminalCount: number;
+  onApproveTerminalProposal: (id: string) => void;
+  onRejectTerminalProposal: (id: string) => void;
+  onAlwaysAllowTerminal: (proposalId?: string) => void;
   onRefreshOllama: () => void;
   onSendPrompt: (prompt: string) => void;
   onStopStream: () => void;
   onClearChat?: () => void;
-  onOpenDiffView: () => void;
   onOpenTerminalView: () => void;
   onRunTerminalCommand?: (command: string) => void;
 }
@@ -221,7 +225,10 @@ interface AgentMessageCardProps {
   msg: AgentMessage;
   isActiveStream: boolean;
   elapsedMs: number;
-  onOpenDiffView: () => void;
+  terminalProposals: TerminalCommandProposal[];
+  onApproveTerminalProposal: (id: string) => void;
+  onRejectTerminalProposal: (id: string) => void;
+  onAlwaysAllowTerminal: (proposalId?: string) => void;
   onOpenTerminalView: () => void;
   onRunTerminalCommand?: (command: string) => void;
 }
@@ -230,7 +237,10 @@ const AgentMessageCard = memo(function AgentMessageCard({
   msg,
   isActiveStream,
   elapsedMs,
-  onOpenDiffView,
+  terminalProposals,
+  onApproveTerminalProposal,
+  onRejectTerminalProposal,
+  onAlwaysAllowTerminal,
   onOpenTerminalView,
   onRunTerminalCommand,
 }: AgentMessageCardProps) {
@@ -317,30 +327,76 @@ const AgentMessageCard = memo(function AgentMessageCard({
           )}
         </div>
 
-        {(msg.proposedDiffIds?.length || msg.proposedTerminalIds?.length) ? (
-          <div className="mt-2.5 flex flex-wrap items-center gap-2">
-            {msg.proposedDiffIds && msg.proposedDiffIds.length > 0 && (
-              <button
-                type="button"
-                onClick={onOpenDiffView}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] whitespace-nowrap"
-              >
-                <FileDiff className="w-3.5 h-3.5" />
-                Inspect Proposed Diff ({msg.proposedDiffIds.length})
-              </button>
-            )}
-            {msg.proposedTerminalIds && msg.proposedTerminalIds.length > 0 && (
-              <button
-                type="button"
-                onClick={onOpenTerminalView}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border border-[var(--fc-accent)] text-[var(--fc-accent)] hover:bg-[var(--fc-elevated)] transition-colors whitespace-nowrap"
-              >
-                <Terminal className="w-3.5 h-3.5" />
-                Inspect in PC Terminal ({msg.proposedTerminalIds.length})
-              </button>
-            )}
+        {msg.proposedTerminalIds && msg.proposedTerminalIds.length > 0 && (
+          <div className="mt-2.5 space-y-2">
+            {msg.proposedTerminalIds.map((tid) => {
+              const proposal = terminalProposals.find((p) => p.id === tid);
+              if (!proposal) return null;
+              if (proposal.status === 'pending') {
+                return (
+                  <div
+                    key={tid}
+                    className="p-2.5 rounded-lg border border-amber-500/40 bg-[var(--fc-surface)] space-y-2"
+                  >
+                    <div className="space-y-0.5">
+                      <p className="text-[11px] font-medium text-amber-400">
+                        Command Permission Required
+                      </p>
+                      <p className="text-[11px] font-mono text-[var(--fc-text)] break-all">
+                        $ {proposal.command}
+                      </p>
+                      {proposal.reason && (
+                        <p className="text-[10px] text-[var(--fc-muted)]">{proposal.reason}</p>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onApproveTerminalProposal(proposal.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] hover:opacity-90 whitespace-nowrap"
+                      >
+                        <Play className="w-3 h-3" />
+                        Run Once
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onAlwaysAllowTerminal(proposal.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 whitespace-nowrap"
+                      >
+                        <ShieldCheck className="w-3 h-3" />
+                        Always Allow
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRejectTerminalProposal(proposal.id)}
+                        className="px-2 py-1 text-[11px] rounded border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] whitespace-nowrap"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </div>
+                );
+              }
+              return (
+                <button
+                  key={tid}
+                  type="button"
+                  onClick={onOpenTerminalView}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono rounded border border-[var(--fc-border)] bg-[var(--fc-surface)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] hover:border-[var(--fc-accent)] transition-colors whitespace-nowrap"
+                >
+                  <Terminal className="w-3 h-3 text-[var(--fc-accent)]" />
+                  <span>
+                    {proposal.command.slice(0, 32)}
+                    {proposal.command.length > 32 ? '...' : ''} ·{' '}
+                    {proposal.status === 'executed'
+                      ? `exit ${proposal.exitCode ?? '?'}`
+                      : 'rejected'}
+                  </span>
+                </button>
+              );
+            })}
           </div>
-        ) : null}
+        )}
       </div>
     </div>
   );
@@ -364,20 +420,20 @@ export function AgentPanel({
   onWarmupModel,
   useVectorRag,
   onToggleVectorRag,
-  autoApplyEdits,
-  onToggleAutoApplyEdits,
   autoRunTerminal,
   onToggleAutoRunTerminal,
   activeFilePath,
   messages,
   isStreaming,
-  pendingDiffCount,
+  terminalProposals,
   pendingTerminalCount,
+  onApproveTerminalProposal,
+  onRejectTerminalProposal,
+  onAlwaysAllowTerminal,
   onRefreshOllama,
   onSendPrompt,
   onStopStream,
   onClearChat,
-  onOpenDiffView,
   onOpenTerminalView,
   onRunTerminalCommand,
 }: AgentPanelProps) {
@@ -448,6 +504,8 @@ export function AgentPanel({
               <p className="text-[11px] text-[var(--fc-muted)] truncate">
                 {ollamaStatus.connected
                   ? `Ollama Connected · ${selectedModel}${
+                      ollamaStatus.anthropicApiSupported === false ? ' · Chat Loop' : ''
+                    }${
                       isWarmingModel
                         ? ' · Loading VRAM'
                         : warmedModel === selectedModel
@@ -504,6 +562,13 @@ export function AgentPanel({
                 onChange={(e) => onChangeOllamaUrl(e.target.value)}
                 className="w-full px-2.5 py-1.5 rounded bg-[var(--fc-surface)] border border-[var(--fc-border)] font-mono text-xs text-[var(--fc-text)] focus:outline-none focus:border-[var(--fc-accent)]"
               />
+              {ollamaStatus.connected && (
+                <p className="text-[11px] font-mono text-[var(--fc-muted)] pt-0.5">
+                  {ollamaStatus.anthropicApiSupported
+                    ? 'Protocol: Claude Agent SDK (/v1/messages)'
+                    : 'Protocol: Ollama /api/chat tool loop (auto text-tool fallback if needed)'}
+                </p>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-2">
@@ -693,39 +758,18 @@ export function AgentPanel({
             </button>
             <button
               type="button"
-              onClick={onToggleAutoApplyEdits}
-              className={`px-2 py-1 rounded border text-[11px] font-medium transition-colors whitespace-nowrap ${
-                autoApplyEdits
-                  ? 'border-amber-500 text-amber-400 bg-[var(--fc-elevated)]'
-                  : 'border-[var(--fc-border)] text-[var(--fc-muted)]'
-              }`}
-            >
-              {autoApplyEdits ? 'Auto-Apply Edits' : 'Diff Review Gate'}
-            </button>
-            <button
-              type="button"
               onClick={onToggleAutoRunTerminal}
               className={`px-2 py-1 rounded border text-[11px] font-medium transition-colors whitespace-nowrap ${
                 autoRunTerminal
-                  ? 'border-amber-500 text-amber-400 bg-[var(--fc-elevated)]'
-                  : 'border-[var(--fc-border)] text-[var(--fc-muted)]'
+                  ? 'border-emerald-500 text-emerald-400 bg-[var(--fc-elevated)]'
+                  : 'border-amber-500/60 text-amber-400 bg-[var(--fc-elevated)]'
               }`}
             >
-              {autoRunTerminal ? 'Auto-Run Terminal' : 'Terminal Gate'}
+              {autoRunTerminal ? 'Terminal: Always Allow' : 'Terminal: Ask Permission'}
             </button>
           </div>
 
           <div className="flex items-center gap-2.5">
-            {pendingDiffCount > 0 && (
-              <button
-                type="button"
-                onClick={onOpenDiffView}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fc-accent)] hover:underline whitespace-nowrap"
-              >
-                <FileDiff className="w-3 h-3" />
-                {pendingDiffCount} Pending
-              </button>
-            )}
             {pendingTerminalCount > 0 && (
               <button
                 type="button"
@@ -754,7 +798,7 @@ export function AgentPanel({
                   Private Offline Coding Agent
                 </p>
                 <p className="text-xs text-[var(--fc-muted)] leading-relaxed">
-                  Routes the official Claude Agent SDK directly to your local Ollama server with LanceDB code retrieval and diff approval gates.
+                  Routes the official Claude Agent SDK directly to your local Ollama server with LanceDB code retrieval, direct file editing, and terminal command permissions.
                 </p>
               </div>
 
@@ -781,7 +825,10 @@ export function AgentPanel({
                   msg={msg}
                   isActiveStream={isActive}
                   elapsedMs={isActive ? elapsedMs : 0}
-                  onOpenDiffView={onOpenDiffView}
+                  terminalProposals={terminalProposals}
+                  onApproveTerminalProposal={onApproveTerminalProposal}
+                  onRejectTerminalProposal={onRejectTerminalProposal}
+                  onAlwaysAllowTerminal={onAlwaysAllowTerminal}
                   onOpenTerminalView={onOpenTerminalView}
                   onRunTerminalCommand={onRunTerminalCommand}
                 />
@@ -858,36 +905,23 @@ export function AgentPanel({
         </div>
       )}
 
-      {/* Global 'Always Allow' / Auto-Execution Controls */}
+      {/* Global Command Permission Control */}
       <div className="px-3 py-2 border-t border-[var(--fc-border)] bg-[var(--fc-surface)] flex items-center justify-between text-xs">
         <div className="flex items-center gap-1.5">
           <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
-          <span className="text-[11px] font-medium text-[var(--fc-text)]">Always Allow (Global)</span>
+          <span className="text-[11px] font-medium text-[var(--fc-text)]">Command Permission</span>
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onToggleAutoApplyEdits}
-            className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
-              autoApplyEdits
-                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
-                : 'bg-[var(--fc-canvas)] text-[var(--fc-muted)] border border-[var(--fc-border)]'
-            }`}
-          >
-            {autoApplyEdits ? 'Edits: Always Allow' : 'Edits: Manual Gate'}
-          </button>
-          <button
-            type="button"
-            onClick={onToggleAutoRunTerminal}
-            className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
-              autoRunTerminal
-                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
-                : 'bg-[var(--fc-canvas)] text-[var(--fc-muted)] border border-[var(--fc-border)]'
-            }`}
-          >
-            {autoRunTerminal ? 'Terminal: Always Allow' : 'Terminal: Manual Gate'}
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={onToggleAutoRunTerminal}
+          className={`px-2.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+            autoRunTerminal
+              ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
+              : 'bg-[var(--fc-canvas)] text-[var(--fc-muted)] border border-[var(--fc-border)] hover:border-[var(--fc-accent)]'
+          }`}
+        >
+          {autoRunTerminal ? 'Always Allow' : 'Ask Before Running'}
+        </button>
       </div>
 
       {/* Ollama Performance Monitoring Footer Widget */}

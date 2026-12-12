@@ -23,9 +23,11 @@ import {
   checkOllamaStatus,
   runTerminalCommand,
   streamAgentTurn,
+  streamTerminalCommand,
   validateLocalOllamaUrl,
   warmupOllamaModel,
 } from './server/agentService.ts';
+import type { AgentGateFeedback } from './src/types/ide.ts';
 
 const PORT = 3000;
 
@@ -288,6 +290,46 @@ async function bootstrap() {
     }
   });
 
+  // Live streaming PC Terminal runner with abort-kill support
+  app.post('/api/terminal/stream', async (req, res) => {
+    const { command } = req.body as { command?: string };
+    if (!command || !command.trim()) {
+      res.status(400).json({ error: 'Command cannot be empty.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    const sendEvent = (payload: unknown) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    try {
+      const cwd = getWorkspaceRoot() || os.homedir();
+      await streamTerminalCommand(command.trim(), cwd, sendEvent, abortController.signal);
+    } catch (err) {
+      sendEvent({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Terminal execution failed',
+      });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
   // LanceDB vector endpoints
   app.get('/api/vector/stats', (req, res) => {
     const embeddingModel = String(req.query.embeddingModel || 'nomic-embed-text');
@@ -365,7 +407,11 @@ async function bootstrap() {
     res.setHeader('Connection', 'keep-alive');
 
     const abortController = new AbortController();
-    req.on('close', () => abortController.abort());
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
 
     const sendEvent = (payload: unknown) => {
       if (!res.writableEnded) {
@@ -385,9 +431,9 @@ async function bootstrap() {
         topP,
         repeatPenalty,
         useVectorRag,
-        autoApplyEdits,
         autoRunTerminal,
         activeFilePath,
+        gateFeedback,
       } = req.body as {
         prompt?: string;
         history?: Array<{ role: string; content: string }>;
@@ -399,9 +445,9 @@ async function bootstrap() {
         topP?: number;
         repeatPenalty?: number;
         useVectorRag?: boolean;
-        autoApplyEdits?: boolean;
         autoRunTerminal?: boolean;
         activeFilePath?: string;
+        gateFeedback?: AgentGateFeedback;
       };
 
       if (!prompt || !prompt.trim()) {
@@ -422,9 +468,9 @@ async function bootstrap() {
           topP,
           repeatPenalty,
           useVectorRag: useVectorRag !== false,
-          autoApplyEdits: Boolean(autoApplyEdits),
           autoRunTerminal: Boolean(autoRunTerminal),
           activeFilePath,
+          gateFeedback,
           abortSignal: abortController.signal,
         },
         sendEvent,

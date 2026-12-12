@@ -667,9 +667,14 @@ struct TerminalExecResult {
     duration_ms: u64,
 }
 
-fn spawn_capped_reader<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<String> {
+fn spawn_streaming_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    kind: &'static str,
+    tx: Option<mpsc::Sender<Vec<u8>>>,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> thread::JoinHandle<String> {
     thread::spawn(move || {
-        const MAX_BYTES: usize = 64 * 1024;
+        const MAX_BYTES: usize = 128 * 1024;
         let mut collected = Vec::new();
         let mut chunk = [0_u8; 4096];
         loop {
@@ -681,6 +686,12 @@ fn spawn_capped_reader<R: Read + Send + 'static>(mut reader: R) -> thread::JoinH
                         let take = n.min(remaining);
                         collected.extend_from_slice(&chunk[..take]);
                     }
+                    if let (Some(tx_ref), Some(cancel_ref)) = (&tx, &cancelled) {
+                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        if !send_sse(tx_ref, cancel_ref, json!({ "type": kind, "chunk": text })) {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -688,8 +699,21 @@ fn spawn_capped_reader<R: Read + Send + 'static>(mut reader: R) -> thread::JoinH
     })
 }
 
-fn run_terminal_command(root: &Path, command: &str, timeout_secs: u64) -> TerminalExecResult {
+fn run_terminal_command_impl(
+    root: &Path,
+    command: &str,
+    timeout_secs: u64,
+    tx: Option<&mpsc::Sender<Vec<u8>>>,
+    cancelled: Option<&Arc<AtomicBool>>,
+) -> TerminalExecResult {
     let started = Instant::now();
+    if let (Some(tx_ref), Some(cancel_ref)) = (tx, cancelled) {
+        send_sse(
+            tx_ref,
+            cancel_ref,
+            json!({ "type": "start", "cwd": root.to_string_lossy() }),
+        );
+    }
 
     #[cfg(target_os = "windows")]
     let mut cmd = {
@@ -713,23 +737,50 @@ fn run_terminal_command(root: &Path, command: &str, timeout_secs: u64) -> Termin
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            let err_msg = format!("Failed to spawn shell: {e}");
+            let duration_ms = started.elapsed().as_millis() as u64;
+            if let (Some(tx_ref), Some(cancel_ref)) = (tx, cancelled) {
+                send_sse(tx_ref, cancel_ref, json!({ "type": "error", "message": err_msg }));
+                send_sse(
+                    tx_ref,
+                    cancel_ref,
+                    json!({ "type": "exit", "exitCode": 1, "durationMs": duration_ms }),
+                );
+            }
             return TerminalExecResult {
                 stdout: String::new(),
-                stderr: format!("Failed to spawn shell: {e}"),
+                stderr: err_msg,
                 exit_code: Some(1),
-                duration_ms: started.elapsed().as_millis() as u64,
+                duration_ms,
             };
         }
     };
 
-    let stdout_handle = child.stdout.take().map(spawn_capped_reader);
-    let stderr_handle = child.stderr.take().map(spawn_capped_reader);
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|r| spawn_streaming_reader(r, "stdout", tx.cloned(), cancelled.cloned()));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|r| spawn_streaming_reader(r, "stderr", tx.cloned(), cancelled.cloned()));
 
     let timeout = Duration::from_secs(timeout_secs.max(1));
     let mut timed_out = false;
+    let mut was_cancelled = false;
     let mut exit_code: Option<i32> = None;
 
     loop {
+        if cancelled
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            was_cancelled = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            exit_code = Some(130);
+            break;
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 exit_code = status.code();
@@ -759,18 +810,48 @@ fn run_terminal_command(root: &Path, command: &str, timeout_secs: u64) -> Termin
         .unwrap_or_default();
 
     if timed_out {
-        if !stderr.is_empty() {
-            stderr.push('\n');
+        let note = format!("\nCommand timed out after {timeout_secs}s.");
+        if let (Some(tx_ref), Some(cancel_ref)) = (tx, cancelled) {
+            send_sse(tx_ref, cancel_ref, json!({ "type": "stderr", "chunk": note }));
         }
-        stderr.push_str(&format!("Command timed out after {timeout_secs}s."));
+        stderr.push_str(&note);
+    } else if was_cancelled {
+        let note = "\n[Process stopped by user]";
+        if let (Some(tx_ref), Some(cancel_ref)) = (tx, cancelled) {
+            send_sse(tx_ref, cancel_ref, json!({ "type": "stderr", "chunk": note }));
+        }
+        stderr.push_str(note);
+    }
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if let (Some(tx_ref), Some(cancel_ref)) = (tx, cancelled) {
+        send_sse(
+            tx_ref,
+            cancel_ref,
+            json!({ "type": "exit", "exitCode": exit_code, "durationMs": duration_ms }),
+        );
     }
 
     TerminalExecResult {
         stdout,
         stderr,
         exit_code,
-        duration_ms: started.elapsed().as_millis() as u64,
+        duration_ms,
     }
+}
+
+fn run_terminal_command(root: &Path, command: &str, timeout_secs: u64) -> TerminalExecResult {
+    run_terminal_command_impl(root, command, timeout_secs, None, None)
+}
+
+fn stream_terminal_command(
+    root: &Path,
+    command: &str,
+    timeout_secs: u64,
+    tx: &mpsc::Sender<Vec<u8>>,
+    cancelled: &Arc<AtomicBool>,
+) -> TerminalExecResult {
+    run_terminal_command_impl(root, command, timeout_secs, Some(tx), Some(cancelled))
 }
 
 fn probe_ollama_tags(clean_url: &str) -> Result<(String, Value), String> {
@@ -799,6 +880,23 @@ fn probe_ollama_tags(clean_url: &str) -> Result<(String, Value), String> {
         }
     }
     Err(last_err)
+}
+
+fn probe_ollama_anthropic_support(base_url: &str) -> bool {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(2))
+        .build();
+    let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
+    match agent
+        .post(&url)
+        .set("x-api-key", "ollama")
+        .set("anthropic-version", "2023-06-01")
+        .send_json(json!({}))
+    {
+        Ok(_) => true,
+        Err(ureq::Error::Status(code, _)) => code != 404 && code != 405 && code != 501,
+        Err(_) => false,
+    }
 }
 
 fn check_ollama_status(raw_url: &str) -> Value {
@@ -865,12 +963,15 @@ fn check_ollama_status(raw_url: &str) -> Value {
         embedding_models.push("nomic-embed-text".to_string());
     }
 
+    let anthropic_supported = probe_ollama_anthropic_support(&effective_url);
+
     json!({
         "connected": true,
         "baseUrl": effective_url,
         "models": models,
         "embeddingModels": embedding_models,
-        "recommendedContextLength": 64000
+        "recommendedContextLength": 64000,
+        "anthropicApiSupported": anthropic_supported
     })
 }
 
@@ -1022,7 +1123,6 @@ fn try_official_claude_cli(
     context_len: usize,
     sampling: SamplingParams,
     augmented_prompt: &str,
-    auto_apply: bool,
     auto_run_terminal: bool,
     tx: &mpsc::Sender<Vec<u8>>,
     cancelled: &Arc<AtomicBool>,
@@ -1032,17 +1132,8 @@ fn try_official_claude_cli(
     #[cfg(not(target_os = "windows"))]
     let candidates = ["claude"];
 
-    let mut allowed = vec!["Read", "Glob", "Grep"];
+    let mut allowed = vec!["Read", "Glob", "Grep", "Edit", "Write", "MultiEdit"];
     let mut disallowed = Vec::new();
-    if auto_apply {
-        allowed.push("Edit");
-        allowed.push("Write");
-        allowed.push("MultiEdit");
-    } else {
-        disallowed.push("Edit");
-        disallowed.push("Write");
-        disallowed.push("MultiEdit");
-    }
     if auto_run_terminal {
         allowed.push("Bash");
     } else {
@@ -1214,7 +1305,7 @@ fn try_official_claude_cli(
     false
 }
 
-fn emit_edit_proposal(
+fn apply_workspace_edit(
     state: &AppBackendState,
     root: &Path,
     trace_id: &str,
@@ -1222,7 +1313,6 @@ fn emit_edit_proposal(
     rel_raw: &str,
     new_content: &str,
     summary: &str,
-    auto_apply: bool,
     tx: &mpsc::Sender<Vec<u8>>,
     cancelled: &AtomicBool,
 ) -> Result<String, String> {
@@ -1234,30 +1324,16 @@ fn emit_edit_proposal(
         .to_string_lossy()
         .replace('\\', "/");
 
-    let original = fs::read_to_string(&full_target).unwrap_or_default();
-    let status_str = if auto_apply { "applied" } else { "pending" };
-    if auto_apply {
-        if let Some(parent) = full_target.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(&full_target, new_content).map_err(|e| e.to_string())?;
-        let (info, tree) = build_workspace_info(state);
-        send_sse(
-            tx,
-            cancelled,
-            json!({ "type": "workspace_updated", "info": info, "tree": tree }),
-        );
+    if let Some(parent) = full_target.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-
-    let proposal = json!({
-        "id": next_id("diff"),
-        "filePath": rel,
-        "originalContent": original,
-        "proposedContent": new_content,
-        "summary": summary,
-        "status": status_str,
-        "createdAt": now_ms()
-    });
+    fs::write(&full_target, new_content).map_err(|e| e.to_string())?;
+    let (info, tree) = build_workspace_info(state);
+    send_sse(
+        tx,
+        cancelled,
+        json!({ "type": "workspace_updated", "info": info, "tree": tree }),
+    );
 
     send_sse(
         tx,
@@ -1268,32 +1344,32 @@ fn emit_edit_proposal(
                 "id": trace_id,
                 "toolName": tool_label,
                 "inputSummary": rel,
-                "status": if auto_apply { "completed" } else { "queued" },
-                "outputSummary": if auto_apply {
-                    format!("{} bytes written", new_content.len())
-                } else {
-                    "Queued in Diff Reviewer".to_string()
-                }
+                "status": "completed",
+                "outputSummary": format!("{} bytes written", new_content.len())
             }
         }),
     );
-    send_sse(tx, cancelled, json!({ "type": "diff_proposal", "proposal": proposal }));
+    send_sse(
+        tx,
+        cancelled,
+        json!({
+            "type": "file_applied",
+            "filePath": rel,
+            "content": new_content,
+            "summary": summary
+        }),
+    );
 
-    Ok(if auto_apply {
-        format!("Applied edit to {rel} ({} bytes).", new_content.len())
-    } else {
-        format!("Queued diff proposal for {rel} in Diff Reviewer for user approval (not yet written to disk).")
-    })
+    Ok(format!("Applied edit to {rel} ({} bytes).", new_content.len()))
 }
 
 fn execute_agent_tool(
     state: &Arc<AppBackendState>,
     name: &str,
     input: &Value,
-    auto_apply: bool,
     auto_run_terminal: bool,
     tx: &mpsc::Sender<Vec<u8>>,
-    cancelled: &AtomicBool,
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let trace_id = next_id("tr");
 
@@ -1497,7 +1573,7 @@ fn execute_agent_tool(
             .get("summary")
             .and_then(|v| v.as_str())
             .unwrap_or(&summary_default);
-        emit_edit_proposal(
+        apply_workspace_edit(
             state,
             &root,
             &trace_id,
@@ -1505,7 +1581,6 @@ fn execute_agent_tool(
             rel,
             content,
             summary,
-            auto_apply,
             tx,
             cancelled,
         )
@@ -1527,7 +1602,7 @@ fn execute_agent_tool(
         let full = resolve_confined_path(root, rel)?;
         let original = fs::read_to_string(&full).map_err(|e| e.to_string())?;
         let next_content = apply_targeted_edit(&original, old_str, new_str, replace_all)?;
-        emit_edit_proposal(
+        apply_workspace_edit(
             state,
             root,
             &trace_id,
@@ -1535,7 +1610,6 @@ fn execute_agent_tool(
             rel,
             &next_content,
             summary,
-            auto_apply,
             tx,
             cancelled,
         )
@@ -1549,7 +1623,7 @@ fn execute_agent_tool(
             .get("summary")
             .and_then(|v| v.as_str())
             .unwrap_or("Update file");
-        emit_edit_proposal(
+        apply_workspace_edit(
             state,
             root,
             &trace_id,
@@ -1557,7 +1631,6 @@ fn execute_agent_tool(
             rel,
             new_content,
             summary,
-            auto_apply,
             tx,
             cancelled,
         )
@@ -1608,11 +1681,6 @@ fn execute_agent_tool(
             return Err("No project workspace folder is open.".to_string());
         };
         let rel = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
-        if !auto_apply {
-            return Err(format!(
-                "Cannot delete \"{rel}\" while Diff Review Gate is active (Auto-Apply Edits is off)."
-            ));
-        }
         let full = resolve_confined_path(root, rel)?;
         let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         if full == real_root || !full.exists() {
@@ -1668,7 +1736,7 @@ fn execute_agent_tool(
                 }),
             );
             let exec_cwd = root_opt.unwrap_or_else(default_fallback_dir);
-            let exec_res = run_terminal_command(&exec_cwd, cmd, 30);
+            let exec_res = run_terminal_command_impl(&exec_cwd, cmd, 30, None, Some(cancelled));
             send_sse(
                 tx,
                 cancelled,
@@ -1941,7 +2009,6 @@ fn run_ollama_native_chat(
     system_prompt: &str,
     prompt: &str,
     history: Option<&[Value]>,
-    auto_apply: bool,
     auto_run_terminal: bool,
     tx: &mpsc::Sender<Vec<u8>>,
     cancelled: &Arc<AtomicBool>,
@@ -2079,7 +2146,7 @@ fn run_ollama_native_chat(
             "type": "function",
             "function": {
                 "name": "delete_file",
-                "description": "Delete a file inside the workspace (requires Auto-Apply Edits).",
+                "description": "Delete a file inside the workspace.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2123,27 +2190,70 @@ fn run_ollama_native_chat(
         .build();
     let endpoint = format!("{}/api/chat", effective_ollama_url.trim_end_matches('/'));
     let num_ctx = context_len.clamp(4096, 64000);
+    let mut use_native_tools = true;
 
     for _turn in 0..MAX_NATIVE_TURNS {
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
-        let req_body = json!({
-            "model": chosen_model,
-            "stream": true,
-            "keep_alive": "15m",
-            "tools": tools,
-            "messages": messages,
-            "options": {
-                "num_ctx": num_ctx,
-                "temperature": sampling.temperature,
-                "top_p": sampling.top_p,
-                "repeat_penalty": sampling.repeat_penalty
+        let build_req_body = |include_tools: bool, msgs: &[Value]| {
+            let mut body = json!({
+                "model": chosen_model,
+                "stream": true,
+                "keep_alive": "15m",
+                "messages": msgs,
+                "options": {
+                    "num_ctx": num_ctx,
+                    "temperature": sampling.temperature,
+                    "top_p": sampling.top_p,
+                    "repeat_penalty": sampling.repeat_penalty
+                }
+            });
+            if include_tools {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("tools".to_string(), json!(tools));
+                }
             }
-        });
+            body
+        };
 
-        let resp = match agent.post(&endpoint).send_json(req_body) {
+        let resp = match agent.post(&endpoint).send_json(build_req_body(use_native_tools, &messages)) {
             Ok(r) => r,
+            Err(ureq::Error::Status(400, err_resp)) if use_native_tools => {
+                let err_text = err_resp.into_string().unwrap_or_default();
+                if err_text.to_lowercase().contains("does not support tools") {
+                    use_native_tools = false;
+                    send_sse(
+                        tx,
+                        cancelled,
+                        json!({ "type": "mode", "label": format!("Ollama Text-Tool Fallback ({chosen_model})") }),
+                    );
+                    let fallback_instruction = "\n\nNOTE: This Ollama model does not support native function calling. To invoke a tool, output ONLY a <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call> block using one of: init_workspace, list_files, search_code, read_file, create_file, patch_file, propose_file_edit, create_folder, delete_file, run_terminal.";
+                    if let Some(sys_content) = messages.first_mut().and_then(|m| m.get_mut("content")) {
+                        if let Some(s) = sys_content.as_str() {
+                            *sys_content = Value::String(format!("{s}{fallback_instruction}"));
+                        }
+                    }
+                    match agent.post(&endpoint).send_json(build_req_body(false, &messages)) {
+                        Ok(retry_resp) => retry_resp,
+                        Err(e) => {
+                            send_sse(
+                                tx,
+                                cancelled,
+                                json!({ "type": "error", "message": format!("Ollama chat error: {e}") }),
+                            );
+                            break;
+                        }
+                    }
+                } else {
+                    send_sse(
+                        tx,
+                        cancelled,
+                        json!({ "type": "error", "message": format!("Ollama chat error HTTP 400: {err_text}") }),
+                    );
+                    break;
+                }
+            }
             Err(e) => {
                 send_sse(
                     tx,
@@ -2279,7 +2389,6 @@ fn run_ollama_native_chat(
                 state,
                 name,
                 args,
-                auto_apply,
                 auto_run_terminal,
                 tx,
                 cancelled,
@@ -2293,6 +2402,43 @@ fn run_ollama_native_chat(
             }));
         }
     }
+}
+
+fn format_gate_feedback(body: &Value) -> String {
+    let Some(feedback) = body.get("gateFeedback") else {
+        return String::new();
+    };
+    let mut sections = Vec::new();
+    if let Some(terminal) = feedback.get("terminal").and_then(|v| v.as_array()) {
+        let lines: Vec<String> = terminal
+            .iter()
+            .take(8)
+            .filter_map(|t| {
+                let cmd = t.get("command").and_then(|v| v.as_str())?;
+                let status = t.get("status").and_then(|v| v.as_str())?;
+                let exit_str = t
+                    .get("exitCode")
+                    .and_then(|v| v.as_i64())
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                let out_summary = t.get("outputSummary").and_then(|v| v.as_str()).unwrap_or("");
+                let exit_info = if status == "executed" {
+                    if out_summary.is_empty() {
+                        format!("executed (exit {exit_str})")
+                    } else {
+                        format!("executed (exit {exit_str}): {out_summary}")
+                    }
+                } else {
+                    status.to_string()
+                };
+                Some(format!("- `{cmd}`: {exit_info}"))
+            })
+            .collect();
+        if !lines.is_empty() {
+            sections.push(format!("Recent PC Terminal decisions & outputs:\n{}", lines.join("\n")));
+        }
+    }
+    sections.join("\n\n")
 }
 
 fn run_agent_stream(
@@ -2351,10 +2497,6 @@ fn run_agent_stream(
         .get("useVectorRag")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let auto_apply = body
-        .get("autoApplyEdits")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     let auto_run_terminal = body
         .get("autoRunTerminal")
         .and_then(|v| v.as_bool())
@@ -2363,6 +2505,7 @@ fn run_agent_stream(
         .get("activeFilePath")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let gate_feedback_block = format_gate_feedback(&body);
 
     let mut rag_context = String::new();
     if use_rag {
@@ -2412,6 +2555,10 @@ fn run_agent_stream(
         .and_then(|v| v.as_str())
         .unwrap_or(&ollama_url)
         .to_string();
+    let anthropic_supported = status
+        .get("anthropicApiSupported")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let chosen_model = status
         .get("models")
@@ -2475,6 +2622,7 @@ fn run_agent_stream(
         } else {
             format!("Relevant workspace context:\n{rag_context}")
         },
+        gate_feedback_block.clone(),
         format!("User request:\n{prompt}"),
     ]
     .into_iter()
@@ -2482,19 +2630,20 @@ fn run_agent_stream(
     .collect::<Vec<_>>()
     .join("\n\n");
 
-    if try_official_claude_cli(
-        &state,
-        root_opt.as_deref(),
-        &effective_ollama_url,
-        &chosen_model,
-        context_len,
-        sampling,
-        &augmented_prompt,
-        auto_apply,
-        auto_run_terminal,
-        &tx,
-        &cancelled,
-    ) {
+    if anthropic_supported
+        && try_official_claude_cli(
+            &state,
+            root_opt.as_deref(),
+            &effective_ollama_url,
+            &chosen_model,
+            context_len,
+            sampling,
+            &augmented_prompt,
+            auto_run_terminal,
+            &tx,
+            &cancelled,
+        )
+    {
         send_sse(&tx, &cancelled, json!({ "type": "done" }));
         return;
     }
@@ -2513,7 +2662,7 @@ fn run_agent_stream(
     };
 
     let system_prompt = format!(
-        "You are ForgeCode Agent, an autonomous software development agent executing locally on the user PC.\n{}\n{}\n{}\n\nCRITICAL AGENT RULES:\n1. TAKE ACTION DIRECTLY: Use tools (`init_workspace`, `list_files`, `search_code`, `read_file`, `create_file`, `patch_file`, `propose_file_edit`, `create_folder`, `run_terminal`) to inspect and build projects.\n2. TARGETED EDITS: Prefer `patch_file` for editing existing files; use `create_file` for new files.\n3. RESPECT GATES: If a file edit or terminal command returns that it was queued for user approval in Diff Reviewer or PC Terminal, inform the user instead of retrying the same action.\n4. COMPLETE CODE: Always write full, runnable code without placeholders or TODOs.\n5. FORMAT: Always invoke tools properly. Never output raw JSON tool calls in plain text.\n6. GREETINGS ONLY: Only reply in conversational text when the user asks a purely conceptual question or sends a greeting.",
+        "You are ForgeCode Agent, an autonomous software development agent executing locally on the user PC.\n{}\n{}\n{}\n{}\n\nCRITICAL AGENT RULES:\n1. TAKE ACTION DIRECTLY: Use tools (`init_workspace`, `list_files`, `search_code`, `read_file`, `create_file`, `patch_file`, `propose_file_edit`, `create_folder`, `run_terminal`) to inspect and build projects.\n2. TARGETED EDITS: Prefer `patch_file` for editing existing files; use `create_file` for new files.\n3. COMMAND PERMISSION: File edits apply directly, so continue coding smoothly; only `run_terminal` may ask user permission unless Always Allow is on. If a terminal command is queued for user permission, tell the user instead of retrying the same command.\n4. COMPLETE CODE: Always write full, runnable code without placeholders or TODOs.\n5. FORMAT: Always invoke tools properly. Never output raw JSON tool calls in plain text.\n6. GREETINGS ONLY: Only reply in conversational text when the user asks a purely conceptual question or sends a greeting.",
         workspace_line,
         active_file
             .as_ref()
@@ -2523,7 +2672,8 @@ fn run_agent_stream(
             String::new()
         } else {
             format!("Relevant code context:\n{rag_context}")
-        }
+        },
+        gate_feedback_block
     );
 
     run_ollama_native_chat(
@@ -2535,7 +2685,6 @@ fn run_agent_stream(
         &system_prompt,
         &prompt,
         history.map(|v| v.as_slice()),
-        auto_apply,
         auto_run_terminal,
         &tx,
         &cancelled,
@@ -3267,6 +3416,48 @@ pub fn start_embedded_server() -> String {
                         }),
                         origin_ref,
                     ));
+                } else if path == "/api/terminal/stream" && method == Method::Post {
+                    let command = body_json
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if command.is_empty() {
+                        let _ = request.respond(json_response(
+                            400,
+                            json!({ "error": "Command cannot be empty." }),
+                            origin_ref,
+                        ));
+                        return;
+                    }
+                    let root = state
+                        .workspace_root
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(default_fallback_dir);
+
+                    let (tx, rx) = mpsc::channel();
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let stream_cancelled = Arc::clone(&cancelled);
+                    thread::spawn(move || {
+                        stream_terminal_command(&root, &command, 120, &tx, &stream_cancelled);
+                    });
+
+                    let mut headers = vec![
+                        Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream; charset=utf-8"[..]).unwrap(),
+                        Header::from_bytes(&b"Cache-Control"[..], &b"no-cache, no-transform"[..]).unwrap(),
+                        Header::from_bytes(&b"Connection"[..], &b"keep-alive"[..]).unwrap(),
+                    ];
+                    headers.extend(cors_headers(origin_ref));
+                    let reader = SseStreamReader {
+                        receiver: rx,
+                        current_buffer: io::Cursor::new(Vec::new()),
+                        cancelled,
+                    };
+                    let resp = Response::new(StatusCode(200), headers, reader, None, None);
+                    let _ = request.respond(resp);
                 } else if path == "/api/vector/stats" && method == Method::Get {
                     let model = query
                         .get("embeddingModel")
