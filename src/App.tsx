@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Palette, X } from 'lucide-react';
-import { apiFetch, initApiBridge } from './lib/api';
+import { apiFetch, getApiBase, initApiBridge, isTauriDesktop } from './lib/api';
 import { AgentPanel } from './components/AgentPanel';
 import { CodeEditorPane } from './components/CodeEditorPane';
 import { FileSidebar } from './components/FileSidebar';
+import { GitPane } from './components/GitPane';
 import { LivePreviewPane } from './components/LivePreviewPane';
 import { TerminalPane } from './components/TerminalPane';
 import { ThemeCustomizerDrawer } from './components/ThemeCustomizerDrawer';
@@ -13,20 +14,29 @@ import type {
   AgentGateFeedback,
   AgentMessage,
   AppUpdateInfo,
+  BackgroundProcessInfo,
+  ChatSessionRecord,
+  ChatSessionSummary,
+  ContextUsageInfo,
   FileNode,
   OllamaSamplingConfig,
   OllamaStatus,
   OpenTab,
   TerminalCommandProposal,
   TerminalEntry,
+  TerminalPermissionRules,
   ThemePreset,
   ThemeTokens,
+  TurnCheckpoint,
   VectorChunkHit,
   VectorIndexStats,
+  VerifyConfig,
+  VerifyResult,
   WorkspaceInfo,
+  WorkspaceSearchHit,
 } from './types/ide';
 
-type CenterView = 'editor' | 'terminal' | 'preview' | 'vector';
+type CenterView = 'editor' | 'git' | 'terminal' | 'preview' | 'vector';
 
 const STORAGE_THEME_KEY = 'forgecode-active-theme';
 const STORAGE_CUSTOM_THEMES_KEY = 'forgecode-custom-themes';
@@ -40,6 +50,57 @@ const DEFAULT_SAMPLING: OllamaSamplingConfig = {
   repeatPenalty: 1.1,
 };
 
+const DEFAULT_ALLOW_PREFIXES = [
+  'git status',
+  'git diff',
+  'git log',
+  'git branch',
+  'ls',
+  'dir',
+  'pwd',
+  'cat ',
+  'head ',
+  'tail ',
+  'wc ',
+  'node -v',
+  'node --version',
+  'python --version',
+  'python3 --version',
+  'npm test',
+  'npm run lint',
+  'npm run build',
+  'npm run typecheck',
+  'npx tsc',
+  'cargo check',
+  'cargo test',
+  'pytest',
+  'ollama list',
+];
+
+const DEFAULT_DENY_PREFIXES = [
+  'rm ',
+  'rm -rf',
+  'del ',
+  'rmdir',
+  'git reset --hard',
+  'git push --force',
+  'git push -f',
+  'git clean -f',
+  'sudo ',
+  'chmod ',
+  'chown ',
+  'curl ',
+  'wget ',
+  'mkfs',
+  'dd ',
+];
+
+const DEFAULT_PERMISSION_RULES: TerminalPermissionRules = {
+  mode: 'rules',
+  allowPrefixes: DEFAULT_ALLOW_PREFIXES,
+  denyPrefixes: DEFAULT_DENY_PREFIXES,
+};
+
 interface SavedAgentSettings {
   ollamaUrl: string;
   selectedModel: string;
@@ -47,7 +108,8 @@ interface SavedAgentSettings {
   contextLength: number;
   sampling: OllamaSamplingConfig;
   useVectorRag: boolean;
-  autoRunTerminal: boolean;
+  permissionRules: TerminalPermissionRules;
+  autoVerify: boolean;
 }
 
 interface SavedSessionState {
@@ -81,12 +143,22 @@ function loadSavedAgentSettings(): SavedAgentSettings {
     contextLength: 16384,
     sampling: DEFAULT_SAMPLING,
     useVectorRag: true,
-    autoRunTerminal: false,
+    permissionRules: DEFAULT_PERMISSION_RULES,
+    autoVerify: true,
   };
   try {
     const raw = localStorage.getItem(STORAGE_AGENT_SETTINGS_KEY);
     if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<SavedAgentSettings>;
+    const parsed = JSON.parse(raw) as Partial<SavedAgentSettings> & { autoRunTerminal?: boolean };
+    const mode =
+      parsed.permissionRules?.mode === 'ask' ||
+      parsed.permissionRules?.mode === 'rules' ||
+      parsed.permissionRules?.mode === 'always'
+        ? parsed.permissionRules.mode
+        : parsed.autoRunTerminal
+          ? 'always'
+          : defaults.permissionRules.mode;
+
     return {
       ollamaUrl: typeof parsed.ollamaUrl === 'string' && parsed.ollamaUrl.trim() ? parsed.ollamaUrl : defaults.ollamaUrl,
       selectedModel: typeof parsed.selectedModel === 'string' && parsed.selectedModel.trim() ? parsed.selectedModel : defaults.selectedModel,
@@ -107,7 +179,16 @@ function loadSavedAgentSettings(): SavedAgentSettings {
             : DEFAULT_SAMPLING.repeatPenalty,
       },
       useVectorRag: typeof parsed.useVectorRag === 'boolean' ? parsed.useVectorRag : defaults.useVectorRag,
-      autoRunTerminal: typeof parsed.autoRunTerminal === 'boolean' ? parsed.autoRunTerminal : defaults.autoRunTerminal,
+      permissionRules: {
+        mode,
+        allowPrefixes: Array.isArray(parsed.permissionRules?.allowPrefixes)
+          ? parsed.permissionRules.allowPrefixes
+          : DEFAULT_ALLOW_PREFIXES,
+        denyPrefixes: Array.isArray(parsed.permissionRules?.denyPrefixes)
+          ? parsed.permissionRules.denyPrefixes
+          : DEFAULT_DENY_PREFIXES,
+      },
+      autoVerify: typeof parsed.autoVerify === 'boolean' ? parsed.autoVerify : defaults.autoVerify,
     };
   } catch {
     return defaults;
@@ -147,6 +228,13 @@ function detectLanguage(filePath: string): string {
   return ext || 'text';
 }
 
+function deriveSessionTitle(messages: AgentMessage[]): string {
+  const firstUser = messages.find((m) => m.role === 'user' && m.content.trim());
+  if (!firstUser) return 'New Session';
+  const clean = firstUser.content.replace(/\s+/g, ' ').trim();
+  return clean.length > 48 ? `${clean.slice(0, 48)}...` : clean;
+}
+
 export default function App() {
   const [savedAgent] = useState<SavedAgentSettings>(loadSavedAgentSettings);
   const [savedSession] = useState<SavedSessionState>(loadSavedSession);
@@ -168,6 +256,7 @@ export default function App() {
   const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
   const [highlightLine, setHighlightLine] = useState<number | null>(null);
   const [previewRevision, setPreviewRevision] = useState<number>(1);
+  const [externalPreviewUrl, setExternalPreviewUrl] = useState<string | null>(null);
 
   const [ollamaUrl, setOllamaUrl] = useState<string>(savedAgent.ollamaUrl);
   const [selectedModel, setSelectedModel] = useState<string>(savedAgent.selectedModel);
@@ -192,16 +281,38 @@ export default function App() {
   const [isIndexing, setIsIndexing] = useState<boolean>(false);
 
   const [useVectorRag, setUseVectorRag] = useState<boolean>(savedAgent.useVectorRag);
-  const [autoRunTerminal, setAutoRunTerminal] = useState<boolean>(savedAgent.autoRunTerminal);
+  const [permissionRules, setPermissionRules] = useState<TerminalPermissionRules>(
+    savedAgent.permissionRules,
+  );
+  const [autoVerify, setAutoVerify] = useState<boolean>(savedAgent.autoVerify);
+  const [verifyConfig, setVerifyConfig] = useState<VerifyConfig>({
+    detectedCommand: null,
+    customCommand: '',
+    effectiveCommand: null,
+    source: 'none',
+  });
+  const [isRunningVerify, setIsRunningVerify] = useState<boolean>(false);
+
   const [contextLength, setContextLength] = useState<number>(savedAgent.contextLength);
   const [sampling, setSampling] = useState<OllamaSamplingConfig>(savedAgent.sampling);
   const [isWarmingModel, setIsWarmingModel] = useState<boolean>(false);
   const [warmedModel, setWarmedModel] = useState<string | null>(null);
+
   const [terminalProposals, setTerminalProposals] = useState<TerminalCommandProposal[]>([]);
-  const [terminalHistory, setTerminalHistory] = useState<TerminalEntry[]>(savedSession.terminalHistory);
+  const [terminalHistory, setTerminalHistory] = useState<TerminalEntry[]>(
+    savedSession.terminalHistory,
+  );
+  const [backgroundProcesses, setBackgroundProcesses] = useState<BackgroundProcessInfo[]>([]);
   const [isRunningCommand, setIsRunningCommand] = useState<boolean>(false);
   const terminalAbortRef = useRef<AbortController | null>(null);
+
   const [messages, setMessages] = useState<AgentMessage[]>(savedSession.messages);
+  const [sessions, setSessions] = useState<ChatSessionSummary[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => `sess-${Date.now()}`);
+  const [activeSessionCreatedAt, setActiveSessionCreatedAt] = useState<number>(() => Date.now());
+  const [serverContextUsage, setServerContextUsage] = useState<ContextUsageInfo | null>(null);
+  const [isCompacting, setIsCompacting] = useState<boolean>(false);
+
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
   const streamAbortRef = useRef<AbortController | null>(null);
   const pendingDeltaRef = useRef<string>('');
@@ -235,6 +346,16 @@ export default function App() {
       toastTimerRef.current = null;
     }, 3200);
   }, []);
+
+  const contextUsage = useMemo<ContextUsageInfo>(() => {
+    if (serverContextUsage && serverContextUsage.maxTokens === contextLength) {
+      return serverContextUsage;
+    }
+    const chars = messages.reduce((sum, m) => sum + (m.content?.length || 0), 0);
+    const usedTokens = Math.min(contextLength, 1400 + Math.ceil(chars / 3.8));
+    const percent = Math.min(100, Math.round((usedTokens / Math.max(1000, contextLength)) * 100));
+    return { usedTokens, maxTokens: contextLength, percent };
+  }, [serverContextUsage, messages, contextLength]);
 
   const flushPendingDeltas = useCallback(() => {
     if (rafFlushRef.current !== null) {
@@ -298,13 +419,23 @@ export default function App() {
         contextLength,
         sampling,
         useVectorRag,
-        autoRunTerminal,
+        permissionRules,
+        autoVerify,
       };
       localStorage.setItem(STORAGE_AGENT_SETTINGS_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota issues
     }
-  }, [ollamaUrl, selectedModel, embeddingModel, contextLength, sampling, useVectorRag, autoRunTerminal]);
+  }, [
+    ollamaUrl,
+    selectedModel,
+    embeddingModel,
+    contextLength,
+    sampling,
+    useVectorRag,
+    permissionRules,
+    autoVerify,
+  ]);
 
   useEffect(() => {
     if (isStreaming) return;
@@ -319,43 +450,63 @@ export default function App() {
     }
   }, [messages, terminalHistory, isStreaming]);
 
-  const openFile = useCallback(async (relPath: string, targetLine?: number) => {
-    setHighlightLine(targetLine ?? null);
-    setCenterView('editor');
-
-    const existing = openTabsRef.current.find((t) => t.path === relPath);
-    if (existing) {
-      setActiveTabPath(relPath);
-      return;
-    }
-
+  const reloadOpenFile = useCallback(async (relPath: string) => {
     try {
       const res = await apiFetch(`/api/workspace/file?path=${encodeURIComponent(relPath)}`);
-      if (!res.ok) {
-        const err = (await res.json()) as { error?: string };
-        showToast(err.error || `Unable to open ${relPath}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { content: string };
+      setOpenTabs((prev) =>
+        prev.map((t) =>
+          t.path === relPath
+            ? { ...t, content: data.content, savedContent: data.content }
+            : t,
+        ),
+      );
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const openFile = useCallback(
+    async (relPath: string, targetLine?: number) => {
+      setHighlightLine(targetLine ?? null);
+      setCenterView('editor');
+
+      const existing = openTabsRef.current.find((t) => t.path === relPath);
+      if (existing) {
+        setActiveTabPath(relPath);
         return;
       }
-      const data = (await res.json()) as { path: string; content: string };
-      const name = relPath.split('/').pop() || relPath;
-      setOpenTabs((prev) => {
-        if (prev.some((t) => t.path === relPath)) return prev;
-        return [
-          ...prev,
-          {
-            path: relPath,
-            name,
-            content: data.content,
-            savedContent: data.content,
-            language: detectLanguage(relPath),
-          },
-        ];
-      });
-      setActiveTabPath(relPath);
-    } catch {
-      showToast(`Failed to read ${relPath}`);
-    }
-  }, [showToast]);
+
+      try {
+        const res = await apiFetch(`/api/workspace/file?path=${encodeURIComponent(relPath)}`);
+        if (!res.ok) {
+          const err = (await res.json()) as { error?: string };
+          showToast(err.error || `Unable to open ${relPath}`);
+          return;
+        }
+        const data = (await res.json()) as { path: string; content: string };
+        const name = relPath.split('/').pop() || relPath;
+        setOpenTabs((prev) => {
+          if (prev.some((t) => t.path === relPath)) return prev;
+          return [
+            ...prev,
+            {
+              path: relPath,
+              name,
+              content: data.content,
+              savedContent: data.content,
+              language: detectLanguage(relPath),
+            },
+          ];
+        });
+        setActiveTabPath(relPath);
+      } catch {
+        showToast(`Failed to read ${relPath}`);
+      }
+    },
+    [showToast],
+  );
 
   const warmupOllama = useCallback(
     async (
@@ -394,28 +545,31 @@ export default function App() {
     [sampling],
   );
 
-  const refreshOllama = useCallback(async (urlToCheck = ollamaUrl) => {
-    try {
-      const res = await apiFetch(`/api/ollama/status?url=${encodeURIComponent(urlToCheck)}`);
-      if (!res.ok) return;
-      const status = (await res.json()) as OllamaStatus;
-      setOllamaStatus(status);
-      if (status.connected && status.models.length > 0) {
-        const targetModel = status.models.some((m) => m.name === selectedModel)
-          ? selectedModel
-          : status.models[0].name;
-        setSelectedModel(targetModel);
-        warmupOllama(status.baseUrl || urlToCheck, targetModel, contextLength);
+  const refreshOllama = useCallback(
+    async (urlToCheck = ollamaUrl) => {
+      try {
+        const res = await apiFetch(`/api/ollama/status?url=${encodeURIComponent(urlToCheck)}`);
+        if (!res.ok) return;
+        const status = (await res.json()) as OllamaStatus;
+        setOllamaStatus(status);
+        if (status.connected && status.models.length > 0) {
+          const targetModel = status.models.some((m) => m.name === selectedModel)
+            ? selectedModel
+            : status.models[0].name;
+          setSelectedModel(targetModel);
+          warmupOllama(status.baseUrl || urlToCheck, targetModel, contextLength);
+        }
+        if (status.embeddingModels.length > 0) {
+          setEmbeddingModel((curr) =>
+            status.embeddingModels.includes(curr) ? curr : status.embeddingModels[0],
+          );
+        }
+      } catch {
+        // Keep disconnected status
       }
-      if (status.embeddingModels.length > 0) {
-        setEmbeddingModel((curr) =>
-          status.embeddingModels.includes(curr) ? curr : status.embeddingModels[0],
-        );
-      }
-    } catch {
-      // Keep disconnected status
-    }
-  }, [ollamaUrl, selectedModel, contextLength, warmupOllama]);
+    },
+    [ollamaUrl, selectedModel, contextLength, warmupOllama],
+  );
 
   const refreshVectorStats = useCallback(async () => {
     try {
@@ -431,61 +585,108 @@ export default function App() {
     }
   }, [embeddingModel]);
 
-  const loadWorkspace = useCallback(async (restoreSaved = false) => {
+  const refreshVerifyConfig = useCallback(async () => {
     try {
-      const res = await apiFetch('/api/workspace');
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        info: WorkspaceInfo;
-        tree: FileNode[];
-      };
-
-      if (!data.info.hasWorkspace && restoreSaved) {
-        try {
-          const lastPath = localStorage.getItem(STORAGE_LAST_WORKSPACE_KEY);
-          if (lastPath) {
-            const reopenRes = await apiFetch('/api/workspace/open', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ rootPath: lastPath }),
-            });
-            if (reopenRes.ok) {
-              const reopened = (await reopenRes.json()) as {
-                info: WorkspaceInfo;
-                tree: FileNode[];
-              };
-              setWorkspaceInfo(reopened.info);
-              setFileTree(reopened.tree);
-              const firstFile =
-                reopened.info.previewEntry ||
-                reopened.tree.find((n) => n.type === 'file')?.path ||
-                null;
-              if (firstFile && openTabsRef.current.length === 0) {
-                await openFile(firstFile);
-              }
-              return;
-            }
-            localStorage.removeItem(STORAGE_LAST_WORKSPACE_KEY);
-          }
-        } catch {
-          // Continue with empty workspace state
-        }
-      }
-
-      setWorkspaceInfo(data.info);
-      setFileTree(data.tree);
-
-      const firstFile =
-        data.info.previewEntry ||
-        data.tree.find((n) => n.type === 'file')?.path ||
-        null;
-      if (firstFile && openTabsRef.current.length === 0) {
-        await openFile(firstFile);
+      const res = await apiFetch('/api/workspace/verify-config');
+      if (res.ok) {
+        const data = (await res.json()) as VerifyConfig;
+        setVerifyConfig(data);
       }
     } catch {
-      showToast('Failed to load workspace metadata.');
+      // Ignore on unsupported runtimes
     }
-  }, [openFile, showToast]);
+  }, []);
+
+  const refreshSessions = useCallback(async (): Promise<ChatSessionSummary[]> => {
+    try {
+      const res = await apiFetch('/api/sessions');
+      if (!res.ok) return [];
+      const data = (await res.json()) as { sessions?: ChatSessionSummary[] };
+      const list = Array.isArray(data.sessions) ? data.sessions : [];
+      setSessions(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const refreshBackgroundProcesses = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/terminal/background');
+      if (!res.ok) return;
+      const data = (await res.json()) as { processes?: BackgroundProcessInfo[] };
+      if (Array.isArray(data.processes)) {
+        setBackgroundProcesses(data.processes);
+      }
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const loadWorkspace = useCallback(
+    async (restoreSaved = false) => {
+      try {
+        const res = await apiFetch('/api/workspace');
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          info: WorkspaceInfo;
+          tree: FileNode[];
+        };
+
+        if (!data.info.hasWorkspace && restoreSaved) {
+          try {
+            const lastPath = localStorage.getItem(STORAGE_LAST_WORKSPACE_KEY);
+            if (lastPath) {
+              const reopenRes = await apiFetch('/api/workspace/open', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ rootPath: lastPath }),
+              });
+              if (reopenRes.ok) {
+                const reopened = (await reopenRes.json()) as {
+                  info: WorkspaceInfo;
+                  tree: FileNode[];
+                };
+                setWorkspaceInfo(reopened.info);
+                setFileTree(reopened.tree);
+                const firstFile =
+                  reopened.info.previewEntry ||
+                  reopened.tree.find((n) => n.type === 'file')?.path ||
+                  null;
+                if (firstFile && openTabsRef.current.length === 0) {
+                  await openFile(firstFile);
+                }
+                await refreshVerifyConfig();
+                await refreshSessions();
+                return;
+              }
+              localStorage.removeItem(STORAGE_LAST_WORKSPACE_KEY);
+            }
+          } catch {
+            // Continue with empty workspace state
+          }
+        }
+
+        setWorkspaceInfo(data.info);
+        setFileTree(data.tree);
+
+        const firstFile =
+          data.info.previewEntry ||
+          data.tree.find((n) => n.type === 'file')?.path ||
+          null;
+        if (firstFile && openTabsRef.current.length === 0) {
+          await openFile(firstFile);
+        }
+        if (data.info.hasWorkspace) {
+          await refreshVerifyConfig();
+          await refreshSessions();
+        }
+      } catch {
+        showToast('Failed to load workspace metadata.');
+      }
+    },
+    [openFile, refreshSessions, refreshVerifyConfig, showToast],
+  );
 
   const checkForUpdates = useCallback(
     async (silent = false) => {
@@ -548,9 +749,101 @@ export default function App() {
       loadWorkspace(true);
       refreshOllama();
       refreshVectorStats();
+      refreshBackgroundProcesses();
       checkForUpdates(true);
     });
   }, []);
+
+  // Auto-save active session per project when conversation finishes updating
+  useEffect(() => {
+    if (isStreaming || !workspaceInfo.hasWorkspace || messages.length === 0) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        const record: ChatSessionRecord = {
+          id: activeSessionId,
+          title: deriveSessionTitle(messages),
+          createdAt: activeSessionCreatedAt,
+          updatedAt: Date.now(),
+          messages: messages.slice(-60),
+          terminalProposals: terminalProposals.slice(0, 30),
+        };
+        const res = await apiFetch('/api/sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(record),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { sessions?: ChatSessionSummary[] };
+          if (Array.isArray(data.sessions)) {
+            setSessions(data.sessions);
+          }
+        }
+      } catch {
+        // Non-fatal session persistence error
+      }
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [
+    messages,
+    terminalProposals,
+    isStreaming,
+    workspaceInfo.hasWorkspace,
+    activeSessionId,
+    activeSessionCreatedAt,
+  ]);
+
+  // Live workspace filesystem watcher + incremental LanceDB stats updates
+  useEffect(() => {
+    if (!workspaceInfo.hasWorkspace || isTauriDesktop()) return;
+    const base = getApiBase();
+    const es = new EventSource(`${base}/api/workspace/events`);
+    es.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data) as {
+          type?: string;
+          changedPaths?: string[];
+          deletedPaths?: string[];
+          info?: WorkspaceInfo;
+          tree?: FileNode[];
+          vectorStats?: VectorIndexStats;
+        };
+        if (data.type !== 'workspace_fs_changed') return;
+        if (data.info) setWorkspaceInfo(data.info);
+        if (data.tree) setFileTree(data.tree);
+        if (data.vectorStats) setVectorStats(data.vectorStats);
+        setPreviewRevision((r) => r + 1);
+
+        if (Array.isArray(data.deletedPaths) && data.deletedPaths.length > 0) {
+          const deletedSet = new Set(data.deletedPaths);
+          setOpenTabs((prev) => prev.filter((t) => !deletedSet.has(t.path)));
+        }
+
+        if (Array.isArray(data.changedPaths) && data.changedPaths.length > 0) {
+          const cleanOpenChanged = openTabsRef.current.filter(
+            (t) => data.changedPaths!.includes(t.path) && t.content === t.savedContent,
+          );
+          for (const tab of cleanOpenChanged) {
+            void reloadOpenFile(tab.path);
+          }
+        }
+      } catch {
+        // Ignore malformed SSE events
+      }
+    };
+    return () => {
+      es.close();
+    };
+  }, [workspaceInfo.hasWorkspace, workspaceInfo.rootPath, reloadOpenFile]);
+
+  // Poll managed background processes while any process is active or Terminal tab is focused
+  const hasActiveBackgroundProc = backgroundProcesses.some((p) => p.running);
+  useEffect(() => {
+    if (!hasActiveBackgroundProc && centerView !== 'terminal') return;
+    const timer = window.setInterval(() => {
+      void refreshBackgroundProcesses();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveBackgroundProc, centerView, refreshBackgroundProcesses]);
 
   const handleOpenWorkspacePath = async (rootPath: string) => {
     try {
@@ -573,6 +866,7 @@ export default function App() {
       setOpenTabs([]);
       setActiveTabPath(null);
       setTerminalProposals([]);
+      setExternalPreviewUrl(null);
       setPreviewRevision((r) => r + 1);
       try {
         localStorage.setItem(STORAGE_LAST_WORKSPACE_KEY, data.info.rootPath);
@@ -580,9 +874,67 @@ export default function App() {
         // Ignore storage quota issues
       }
       await refreshVectorStats();
+      await refreshVerifyConfig();
+      const loadedSessions = await refreshSessions();
+      if (loadedSessions.length > 0) {
+        await handleSelectSession(loadedSessions[0].id);
+      } else {
+        setMessages([]);
+        setActiveSessionId(`sess-${Date.now()}`);
+        setActiveSessionCreatedAt(Date.now());
+      }
       showToast(`Opened workspace: ${data.info.name}`);
     } catch {
       showToast('Error opening workspace path.');
+    }
+  };
+
+  const handleSelectSession = async (sessionId: string) => {
+    if (isStreaming) return;
+    try {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { session?: ChatSessionRecord };
+      if (!data.session) return;
+      setActiveSessionId(data.session.id);
+      setActiveSessionCreatedAt(data.session.createdAt);
+      setMessages(data.session.messages || []);
+      setTerminalProposals(data.session.terminalProposals || []);
+      setServerContextUsage(null);
+    } catch {
+      showToast('Failed to load saved session.');
+    }
+  };
+
+  const handleCreateNewSession = () => {
+    if (isStreaming) return;
+    setActiveSessionId(`sess-${Date.now()}`);
+    setActiveSessionCreatedAt(Date.now());
+    setMessages([]);
+    setTerminalProposals([]);
+    setServerContextUsage(null);
+    showToast('Started new chat session.');
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    if (isStreaming) return;
+    try {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { sessions?: ChatSessionSummary[] };
+      const nextList = data.sessions || [];
+      setSessions(nextList);
+      if (sessionId === activeSessionId) {
+        if (nextList.length > 0) {
+          await handleSelectSession(nextList[0].id);
+        } else {
+          handleCreateNewSession();
+        }
+      }
+    } catch {
+      showToast('Failed to delete session.');
     }
   };
 
@@ -694,9 +1046,292 @@ export default function App() {
     }
   };
 
+  const handleSearchWorkspace = async (
+    query: string,
+    opts: { caseSensitive: boolean; useRegex: boolean },
+  ): Promise<WorkspaceSearchHit[]> => {
+    const res = await apiFetch('/api/workspace/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query,
+        caseSensitive: opts.caseSensitive,
+        useRegex: opts.useRegex,
+      }),
+    });
+    const data = (await res.json()) as { hits?: WorkspaceSearchHit[]; error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || 'Workspace search failed');
+    }
+    return data.hits || [];
+  };
+
+  const handleReplaceWorkspace = async (
+    query: string,
+    replacement: string,
+    opts: { caseSensitive: boolean; useRegex: boolean },
+  ): Promise<{ filesChanged: number; replacements: number }> => {
+    const res = await apiFetch('/api/workspace/replace', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query,
+        replacement,
+        caseSensitive: opts.caseSensitive,
+        useRegex: opts.useRegex,
+      }),
+    });
+    const data = (await res.json()) as {
+      filesChanged?: number;
+      replacements?: number;
+      tree?: FileNode[];
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(data.error || 'Workspace replace failed');
+    }
+    if (data.tree) setFileTree(data.tree);
+    for (const tab of openTabsRef.current) {
+      void reloadOpenFile(tab.path);
+    }
+    setPreviewRevision((r) => r + 1);
+    return {
+      filesChanged: data.filesChanged || 0,
+      replacements: data.replacements || 0,
+    };
+  };
+
+  const handleSaveCustomVerifyCommand = async (cmd: string) => {
+    try {
+      const res = await apiFetch('/api/workspace/verify-config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customCommand: cmd }),
+      });
+      const data = (await res.json()) as VerifyConfig & { error?: string };
+      if (!res.ok) {
+        showToast(data.error || 'Failed to save verification command.');
+        return;
+      }
+      setVerifyConfig(data);
+      showToast(
+        data.effectiveCommand
+          ? `Verification command set: ${data.effectiveCommand}`
+          : 'Cleared custom verification command.',
+      );
+    } catch {
+      showToast('Failed to save verification command.');
+    }
+  };
+
+  const handleRunManualVerify = async () => {
+    if (isRunningVerify) return;
+    setIsRunningVerify(true);
+    try {
+      const res = await apiFetch('/api/workspace/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json()) as { result?: VerifyResult; error?: string };
+      if (!res.ok || !data.result) {
+        showToast(data.error || 'Verification failed.');
+        return;
+      }
+      const vr = data.result;
+      setMessages((prev) => {
+        const idx = [...prev].reverse().findIndex((m) => m.role === 'assistant');
+        if (idx === -1) return prev;
+        const targetIdx = prev.length - 1 - idx;
+        return prev.map((m, i) => (i === targetIdx ? { ...m, verifyResult: vr } : m));
+      });
+      showToast(
+        vr.passed
+          ? `Verify passed (${vr.durationMs} ms)`
+          : `Verify failed (exit ${vr.exitCode ?? '?'})`,
+      );
+    } catch {
+      showToast('Verification failed.');
+    } finally {
+      setIsRunningVerify(false);
+    }
+  };
+
+  const handleRestoreCheckpoint = async (checkpointId: string, messageId: string) => {
+    if (isStreaming) return;
+    try {
+      const res = await apiFetch('/api/checkpoints/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ checkpointId }),
+      });
+      const data = (await res.json()) as {
+        restoredFiles?: string[];
+        removedFiles?: string[];
+        info?: WorkspaceInfo;
+        tree?: FileNode[];
+        error?: string;
+      };
+      if (!res.ok) {
+        showToast(data.error || 'Failed to restore checkpoint.');
+        return;
+      }
+      if (data.info) setWorkspaceInfo(data.info);
+      if (data.tree) setFileTree(data.tree);
+
+      const removedSet = new Set(data.removedFiles || []);
+      setOpenTabs((prev) => prev.filter((t) => !removedSet.has(t.path)));
+      for (const relPath of data.restoredFiles || []) {
+        if (openTabsRef.current.some((t) => t.path === relPath)) {
+          void reloadOpenFile(relPath);
+        }
+      }
+      setMessages((prev) =>
+        prev.map((m) => (m.id === messageId ? { ...m, checkpointRestored: true } : m)),
+      );
+      setPreviewRevision((r) => r + 1);
+      const count = (data.restoredFiles?.length || 0) + (data.removedFiles?.length || 0);
+      showToast(`Rewound ${count} file${count === 1 ? '' : 's'} to pre-turn checkpoint.`);
+    } catch {
+      showToast('Failed to restore checkpoint.');
+    }
+  };
+
+  const handleCompactContext = async () => {
+    if (isStreaming || isCompacting || messages.length <= 2) return;
+    setIsCompacting(true);
+    try {
+      const historyPayload = messages
+        .filter((m) => m.content && m.content.trim())
+        .map((m) => ({ role: m.role, content: m.content }));
+      const res = await apiFetch('/api/agent/compact', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          history: historyPayload,
+          ollamaUrl,
+          model: selectedModel,
+          contextLength,
+        }),
+      });
+      const data = (await res.json()) as {
+        didCompact?: boolean;
+        compacted?: boolean;
+        summary?: string | null;
+        beforeTokens?: number;
+        afterTokens?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        showToast(data.error || 'Context compaction failed.');
+        return;
+      }
+      if ((data.didCompact || data.compacted) && data.summary) {
+        const recent = messages.slice(-2);
+        const summaryMsg: AgentMessage = {
+          id: `compact-${Date.now()}`,
+          role: 'assistant',
+          modeLabel: 'Compacted Context',
+          content: `**Session Summary**\n\n${data.summary}`,
+          timestamp: Date.now(),
+        };
+        setMessages([summaryMsg, ...recent]);
+        if (typeof data.afterTokens === 'number') {
+          setServerContextUsage({
+            usedTokens: data.afterTokens,
+            maxTokens: contextLength,
+            percent: Math.min(
+              100,
+              Math.round((data.afterTokens / Math.max(1000, contextLength)) * 100),
+            ),
+            compacted: true,
+          });
+        }
+        showToast(
+          `Compacted context (${data.beforeTokens ?? '?'} → ${data.afterTokens ?? '?'} tokens).`,
+        );
+      } else {
+        showToast('Need more turns before compacting.');
+      }
+    } catch {
+      showToast('Context compaction failed.');
+    } finally {
+      setIsCompacting(false);
+    }
+  };
+
   const handleStopTerminalCommand = useCallback(() => {
     terminalAbortRef.current?.abort();
   }, []);
+
+  const handleSendTerminalStdin = async (processId: string, input: string) => {
+    try {
+      const res = await apiFetch('/api/terminal/stdin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ processId, input }),
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(data.error || 'Process no longer accepts stdin.');
+      }
+    } catch {
+      showToast('Failed to send stdin to process.');
+    }
+  };
+
+  const handleRunBackgroundProcess = async (command: string) => {
+    try {
+      const res = await apiFetch('/api/terminal/background/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command }),
+      });
+      const data = (await res.json()) as {
+        processes?: BackgroundProcessInfo[];
+        error?: string;
+      };
+      if (!res.ok) {
+        showToast(data.error || 'Failed to start background process.');
+        return;
+      }
+      if (data.processes) setBackgroundProcesses(data.processes);
+      showToast(`Started background process: ${command}`);
+    } catch {
+      showToast('Failed to start background process.');
+    }
+  };
+
+  const handleStopBackgroundProcess = async (id: string) => {
+    try {
+      const res = await apiFetch('/api/terminal/background/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id }),
+      });
+      const data = (await res.json()) as {
+        processes?: BackgroundProcessInfo[];
+        error?: string;
+      };
+      if (res.ok && data.processes) {
+        setBackgroundProcesses(data.processes);
+      }
+    } catch {
+      showToast('Failed to stop background process.');
+    }
+  };
+
+  const handleClearBackgroundProcesses = async () => {
+    try {
+      const res = await apiFetch('/api/terminal/background/clear', { method: 'POST' });
+      const data = (await res.json()) as { processes?: BackgroundProcessInfo[] };
+      if (res.ok && data.processes) {
+        setBackgroundProcesses(data.processes);
+      }
+    } catch {
+      // Ignore
+    }
+  };
 
   const handleRunTerminalCommand = async (command: string, proposalId?: string) => {
     const trimmedCmd = command.trim();
@@ -708,6 +1343,7 @@ export default function App() {
     setIsRunningCommand(true);
 
     let cwdVal = workspaceInfoRef.current.rootPath;
+    let processIdVal: string | undefined;
     let stdoutBuf = '';
     let stderrBuf = '';
     let finalExitCode: number | null = null;
@@ -734,6 +1370,7 @@ export default function App() {
           item.id === entryId
             ? {
                 ...item,
+                processId: processIdVal,
                 cwd: cwdVal,
                 stdout: stdoutBuf,
                 stderr: stderrBuf,
@@ -812,14 +1449,16 @@ export default function App() {
             try {
               const ev = JSON.parse(jsonStr) as {
                 type: string;
+                processId?: string;
                 cwd?: string;
                 chunk?: string;
                 exitCode?: number | null;
                 durationMs?: number;
                 message?: string;
               };
-              if (ev.type === 'start' && ev.cwd) {
-                cwdVal = ev.cwd;
+              if (ev.type === 'start') {
+                if (ev.cwd) cwdVal = ev.cwd;
+                if (ev.processId) processIdVal = ev.processId;
                 syncEntry(true);
               } else if (ev.type === 'stdout' && ev.chunk) {
                 stdoutBuf += ev.chunk;
@@ -878,7 +1517,9 @@ export default function App() {
     } catch (err) {
       if ((err as Error).name === 'AbortError') {
         if (!stderrBuf.includes('[Process stopped by user]')) {
-          stderrBuf = stderrBuf ? `${stderrBuf}\n[Process stopped by user]` : '[Process stopped by user]';
+          stderrBuf = stderrBuf
+            ? `${stderrBuf}\n[Process stopped by user]`
+            : '[Process stopped by user]';
         }
         finalExitCode = 130;
         syncEntry(false);
@@ -921,8 +1562,26 @@ export default function App() {
     handleRunTerminalCommand(proposal.command, proposal.id);
   };
 
+  const handleAllowPrefixForProposal = (prefix: string, proposalId: string) => {
+    const cleaned = prefix.trim();
+    if (cleaned) {
+      setPermissionRules((prev) => ({
+        ...prev,
+        mode: prev.mode === 'always' ? 'always' : 'rules',
+        allowPrefixes: prev.allowPrefixes.includes(cleaned)
+          ? prev.allowPrefixes
+          : [...prev.allowPrefixes, cleaned],
+      }));
+      showToast(`Added "${cleaned}" to allowed command rules.`);
+    }
+    const target = terminalProposals.find((p) => p.id === proposalId && p.status === 'pending');
+    if (target) {
+      handleRunTerminalCommand(target.command, target.id);
+    }
+  };
+
   const handleAlwaysAllowTerminal = (proposalId?: string) => {
-    setAutoRunTerminal(true);
+    setPermissionRules((prev) => ({ ...prev, mode: 'always' }));
     showToast('Terminal permission set to Always Allow.');
     if (proposalId) {
       const target = terminalProposals.find((p) => p.id === proposalId && p.status === 'pending');
@@ -932,7 +1591,7 @@ export default function App() {
     }
   };
 
-  const handleSendPrompt = async (prompt: string) => {
+  const handleSendPrompt = async (prompt: string, pinnedFiles: string[] = []) => {
     const userMsgId = `u-${Date.now()}`;
     const assistantMsgId = `a-${Date.now()}`;
 
@@ -951,6 +1610,7 @@ export default function App() {
         role: 'user',
         content: prompt,
         timestamp: Date.now(),
+        pinnedFiles: pinnedFiles.length > 0 ? pinnedFiles : undefined,
       },
       {
         id: assistantMsgId,
@@ -960,7 +1620,6 @@ export default function App() {
         streamStartedAt: Date.now(),
         toolTraces: [],
         ragHits: [],
-        proposedDiffIds: [],
         proposedTerminalIds: [],
       },
     ]);
@@ -971,7 +1630,7 @@ export default function App() {
 
     const historyPayload = messages
       .filter((m) => m.content && m.content.trim())
-      .slice(-10)
+      .slice(-14)
       .map((m) => ({ role: m.role, content: m.content }));
 
     const seenCommands = new Set<string>();
@@ -1019,7 +1678,10 @@ export default function App() {
           topP: sampling.topP,
           repeatPenalty: sampling.repeatPenalty,
           useVectorRag,
-          autoRunTerminal,
+          autoRunTerminal: permissionRules.mode === 'always',
+          permissionRules,
+          autoVerify,
+          pinnedFiles,
           activeFilePath: activeTabPath,
           gateFeedback,
         }),
@@ -1059,6 +1721,11 @@ export default function App() {
               hits?: VectorChunkHit[];
               trace?: NonNullable<AgentMessage['toolTraces']>[number];
               proposal?: TerminalCommandProposal;
+              checkpoint?: TurnCheckpoint;
+              result?: VerifyResult;
+              usage?: ContextUsageInfo;
+              beforeTokens?: number;
+              afterTokens?: number;
             };
 
             if (ev.type === 'text_delta' && ev.delta) {
@@ -1122,6 +1789,34 @@ export default function App() {
               );
               setPreviewRevision((r) => r + 1);
               loadWorkspace();
+            } else if (ev.type === 'checkpoint_updated' && ev.checkpoint) {
+              const cp = ev.checkpoint;
+              const paths = cp.files.map((f) => f.path);
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        checkpointId: cp.id,
+                        checkpointFiles: paths,
+                        checkpointRestored: Boolean(cp.restoredAt),
+                      }
+                    : m,
+                ),
+              );
+            } else if (ev.type === 'verify_result' && ev.result) {
+              const vr = ev.result;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId ? { ...m, verifyResult: vr } : m,
+                ),
+              );
+            } else if (ev.type === 'context_usage' && ev.usage) {
+              setServerContextUsage(ev.usage);
+            } else if (ev.type === 'context_compacted') {
+              showToast(
+                `Auto-compacted older turns (${ev.beforeTokens ?? '?'} → ${ev.afterTokens ?? '?'} tokens).`,
+              );
             } else if (ev.type === 'workspace_updated') {
               const info = (ev as unknown as { info?: WorkspaceInfo }).info;
               const tree = (ev as unknown as { tree?: FileNode[] }).tree;
@@ -1215,12 +1910,13 @@ export default function App() {
   const handleClearSession = () => {
     if (isStreaming) return;
     setMessages([]);
+    setServerContextUsage(null);
     try {
       localStorage.removeItem(STORAGE_SESSION_KEY);
     } catch {
       // Ignore
     }
-    showToast('Cleared agent conversation history.');
+    showToast('Cleared active conversation.');
   };
 
   const handleSaveCustomTheme = (name: string) => {
@@ -1267,6 +1963,7 @@ export default function App() {
           {(
             [
               { id: 'editor', label: 'Code Editor' },
+              { id: 'git', label: 'Git' },
               {
                 id: 'terminal',
                 label:
@@ -1369,6 +2066,8 @@ export default function App() {
           onOpenWorkspacePath={handleOpenWorkspacePath}
           onIndexWorkspace={handleIndexWorkspace}
           onSearchVectors={handleSearchVectors}
+          onSearchWorkspace={handleSearchWorkspace}
+          onReplaceWorkspace={handleReplaceWorkspace}
           onOpenFileAtLine={(p, line) => openFile(p, line)}
           appVersion={updateInfo?.currentVersion || '0.1.0'}
           updateInfo={updateInfo}
@@ -1405,14 +2104,39 @@ export default function App() {
             />
           )}
 
+          {centerView === 'git' && (
+            <GitPane
+              hasWorkspace={workspaceInfo.hasWorkspace}
+              ollamaUrl={ollamaUrl}
+              selectedModel={selectedModel}
+              onWorkspaceFilesChanged={() => {
+                void loadWorkspace();
+                for (const tab of openTabsRef.current) {
+                  void reloadOpenFile(tab.path);
+                }
+                setPreviewRevision((r) => r + 1);
+              }}
+              onOpenFile={(p) => openFile(p)}
+            />
+          )}
+
           {centerView === 'terminal' && (
             <TerminalPane
               workspaceRoot={workspaceInfo.rootPath}
               proposals={terminalProposals}
               entries={terminalHistory}
+              backgroundProcesses={backgroundProcesses}
               isRunning={isRunningCommand}
               onRunCommand={handleRunTerminalCommand}
               onStopCommand={handleStopTerminalCommand}
+              onSendStdin={handleSendTerminalStdin}
+              onRunBackgroundProcess={handleRunBackgroundProcess}
+              onStopBackgroundProcess={handleStopBackgroundProcess}
+              onClearBackgroundProcesses={handleClearBackgroundProcesses}
+              onOpenPreviewUrl={(url) => {
+                setExternalPreviewUrl(url);
+                setCenterView('preview');
+              }}
               onRejectProposal={handleRejectTerminalProposal}
               onClearHistory={() => setTerminalHistory([])}
             />
@@ -1423,6 +2147,8 @@ export default function App() {
               hasHtmlPreview={workspaceInfo.hasHtmlPreview}
               previewEntry={workspaceInfo.previewEntry}
               previewRevision={previewRevision}
+              externalUrl={externalPreviewUrl}
+              onClearExternalUrl={() => setExternalPreviewUrl(null)}
               onRefresh={() => setPreviewRevision((r) => r + 1)}
             />
           )}
@@ -1463,15 +2189,33 @@ export default function App() {
           }
           useVectorRag={useVectorRag}
           onToggleVectorRag={() => setUseVectorRag((v) => !v)}
-          autoRunTerminal={autoRunTerminal}
-          onToggleAutoRunTerminal={() => setAutoRunTerminal((v) => !v)}
+          permissionRules={permissionRules}
+          onChangePermissionRules={setPermissionRules}
+          autoVerify={autoVerify}
+          onToggleAutoVerify={() => setAutoVerify((v) => !v)}
+          verifyConfig={verifyConfig}
+          onSaveCustomVerifyCommand={handleSaveCustomVerifyCommand}
+          onRunManualVerify={handleRunManualVerify}
+          isRunningVerify={isRunningVerify}
+          projectRulesFile={workspaceInfo.projectRulesFile || null}
+          fileTree={fileTree}
           activeFilePath={activeTabPath}
           messages={messages}
           isStreaming={isStreaming}
+          sessions={sessions}
+          activeSessionId={activeSessionId}
+          onSelectSession={handleSelectSession}
+          onCreateNewSession={handleCreateNewSession}
+          onDeleteSession={handleDeleteSession}
+          contextUsage={contextUsage}
+          isCompacting={isCompacting}
+          onCompactContext={handleCompactContext}
+          onRestoreCheckpoint={handleRestoreCheckpoint}
           terminalProposals={terminalProposals}
           pendingTerminalCount={pendingTerminalCount}
           onApproveTerminalProposal={handleApproveTerminalProposal}
           onRejectTerminalProposal={handleRejectTerminalProposal}
+          onAllowPrefixForProposal={handleAllowPrefixForProposal}
           onAlwaysAllowTerminal={handleAlwaysAllowTerminal}
           onRefreshOllama={() => refreshOllama(ollamaUrl)}
           onSendPrompt={handleSendPrompt}

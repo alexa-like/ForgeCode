@@ -14,6 +14,8 @@ export interface WorkspaceInfo {
   fileCount: number;
   hasHtmlPreview: boolean;
   previewEntry: string | null;
+  hasProjectRules?: boolean;
+  projectRulesFile?: string | null;
 }
 
 export interface OpenTab {
@@ -60,6 +62,14 @@ export interface OllamaStatus {
   error?: string;
 }
 
+export type TerminalPermissionMode = 'ask' | 'rules' | 'always';
+
+export interface TerminalPermissionRules {
+  mode: TerminalPermissionMode;
+  allowPrefixes: string[];
+  denyPrefixes: string[];
+}
+
 export interface AgentGateFeedback {
   terminal: Array<{
     command: string;
@@ -83,6 +93,44 @@ export interface AgentToolTrace {
   outputSummary?: string;
 }
 
+export interface VerifyResult {
+  command: string;
+  passed: boolean;
+  exitCode: number | null;
+  output: string;
+  durationMs: number;
+  attempt?: number;
+}
+
+export interface VerifyConfig {
+  detectedCommand: string | null;
+  customCommand: string;
+  effectiveCommand: string | null;
+  source: 'custom' | 'package.json' | 'cargo' | 'python' | 'none';
+}
+
+export interface CheckpointFileEntry {
+  path: string;
+  existedBefore: boolean;
+  snapshotFile: string | null;
+  lastAction: 'create' | 'modify' | 'delete';
+}
+
+export interface TurnCheckpoint {
+  id: string;
+  promptSummary: string;
+  createdAt: number;
+  restoredAt?: number | null;
+  files: CheckpointFileEntry[];
+}
+
+export interface ContextUsageInfo {
+  usedTokens: number;
+  maxTokens: number;
+  percent: number;
+  compacted?: boolean;
+}
+
 export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -96,6 +144,65 @@ export interface AgentMessage {
   toolTraces?: AgentToolTrace[];
   ragHits?: VectorChunkHit[];
   proposedTerminalIds?: string[];
+  checkpointId?: string;
+  checkpointFiles?: string[];
+  checkpointRestored?: boolean;
+  verifyResult?: VerifyResult;
+  pinnedFiles?: string[];
+}
+
+export interface ChatSessionRecord {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: AgentMessage[];
+  terminalProposals: TerminalCommandProposal[];
+}
+
+export interface ChatSessionSummary {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+}
+
+export interface WorkspaceSearchHit {
+  filePath: string;
+  line: number;
+  column: number;
+  lineText: string;
+}
+
+export interface BackgroundProcessInfo {
+  id: string;
+  command: string;
+  cwd: string;
+  running: boolean;
+  exitCode: number | null;
+  startedAt: number;
+  detectedUrls: string[];
+  logsTail: string;
+}
+
+export interface GitFileChange {
+  path: string;
+  status: string;
+  staged: boolean;
+  unstaged: boolean;
+  untracked: boolean;
+}
+
+export interface GitStatusInfo {
+  isRepo: boolean;
+  gitAvailable: boolean;
+  branch: string;
+  branches: string[];
+  ahead: number;
+  behind: number;
+  changes: GitFileChange[];
+  error?: string;
 }
 
 export interface AppUpdateInfo {
@@ -141,6 +248,7 @@ export interface TerminalCommandProposal {
   command: string;
   reason: string;
   status: 'pending' | 'executed' | 'rejected';
+  blockedByRule?: string;
   stdout?: string;
   stderr?: string;
   exitCode?: number | null;
@@ -149,6 +257,7 @@ export interface TerminalCommandProposal {
 
 export interface TerminalEntry {
   id: string;
+  processId?: string;
   command: string;
   cwd: string;
   stdout: string;
@@ -158,4 +267,3 @@ export interface TerminalEntry {
   timestamp: number;
   running?: boolean;
 }
-

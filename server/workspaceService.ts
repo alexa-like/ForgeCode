@@ -1,7 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import type { FileNode, WorkspaceInfo } from '../src/types/ide.ts';
+import type { FileNode, WorkspaceInfo, WorkspaceSearchHit } from '../src/types/ide.ts';
 
 let currentWorkspaceRoot: string | null = null;
 
@@ -236,6 +236,8 @@ export function getWorkspaceInfo(): WorkspaceInfo {
     }
   }
 
+  const rulesInfo = detectProjectRulesFile(currentWorkspaceRoot);
+
   return {
     rootPath: currentWorkspaceRoot,
     name: path.basename(currentWorkspaceRoot) || currentWorkspaceRoot,
@@ -243,6 +245,8 @@ export function getWorkspaceInfo(): WorkspaceInfo {
     fileCount,
     hasHtmlPreview: previewEntry !== null,
     previewEntry,
+    hasProjectRules: Boolean(rulesInfo),
+    projectRulesFile: rulesInfo,
   };
 }
 
@@ -320,3 +324,148 @@ export function listAllCodeFilePaths(dirPath?: string, rootOverride?: string): s
   }
   return results;
 }
+
+const PROJECT_RULES_CANDIDATES = ['FORGECODE.md', 'CLAUDE.md', '.forgecode/rules.md'];
+
+export function detectProjectRulesFile(rootOverride?: string | null): string | null {
+  const root = rootOverride ?? currentWorkspaceRoot;
+  if (!root || !fs.existsSync(root)) return null;
+  for (const rel of PROJECT_RULES_CANDIDATES) {
+    try {
+      const full = resolveConfinedPath(rel, root);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        return rel;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+export function readProjectRules(rootOverride?: string | null): { file: string; content: string } | null {
+  const root = rootOverride ?? currentWorkspaceRoot;
+  if (!root || !fs.existsSync(root)) return null;
+  const parts: string[] = [];
+  let primaryFile = '';
+  for (const rel of PROJECT_RULES_CANDIDATES) {
+    try {
+      const full = resolveConfinedPath(rel, root);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        const text = fs.readFileSync(full, 'utf-8').trim();
+        if (text) {
+          if (!primaryFile) primaryFile = rel;
+          parts.push(`### ${rel}\n${text.slice(0, 4000)}`);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (parts.length === 0) return null;
+  return {
+    file: primaryFile,
+    content: parts.join('\n\n').slice(0, 6000),
+  };
+}
+
+export function searchWorkspaceFiles(
+  query: string,
+  options: { caseSensitive?: boolean; useRegex?: boolean; maxHits?: number } = {},
+): WorkspaceSearchHit[] {
+  const root = requireWorkspaceRoot();
+  const trimmed = query;
+  if (!trimmed) return [];
+
+  const maxHits = Math.min(300, Math.max(1, options.maxHits ?? 150));
+  const flags = options.caseSensitive ? 'g' : 'gi';
+  let regex: RegExp;
+  if (options.useRegex) {
+    regex = new RegExp(trimmed, flags);
+  } else {
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    regex = new RegExp(escaped, flags);
+  }
+
+  const files = listAllCodeFilePaths(root, root);
+  const hits: WorkspaceSearchHit[] = [];
+
+  for (const relPath of files) {
+    try {
+      const { content } = readFileSafe(relPath);
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i += 1) {
+        const lineText = lines[i];
+        regex.lastIndex = 0;
+        const m = regex.exec(lineText);
+        if (m) {
+          hits.push({
+            filePath: relPath,
+            line: i + 1,
+            column: m.index + 1,
+            lineText: lineText.trim().slice(0, 240),
+          });
+          if (hits.length >= maxHits) {
+            return hits;
+          }
+        }
+      }
+    } catch {
+      // Skip unreadable file
+    }
+  }
+
+  return hits;
+}
+
+export function replaceInWorkspace(
+  query: string,
+  replacement: string,
+  options: { caseSensitive?: boolean; useRegex?: boolean; filePaths?: string[] } = {},
+): { filesModified: number; totalReplacements: number; updatedFiles: Array<{ path: string; content: string }> } {
+  const root = requireWorkspaceRoot();
+  if (!query) {
+    throw new Error('Search query cannot be empty.');
+  }
+
+  const flags = options.caseSensitive ? 'g' : 'gi';
+  const regex = options.useRegex
+    ? new RegExp(query, flags)
+    : new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
+
+  const targets =
+    Array.isArray(options.filePaths) && options.filePaths.length > 0
+      ? options.filePaths
+      : listAllCodeFilePaths(root, root);
+
+  let filesModified = 0;
+  let totalReplacements = 0;
+  const updatedFiles: Array<{ path: string; content: string }> = [];
+
+  for (const relPath of targets) {
+    try {
+      const full = resolveConfinedPath(relPath, root);
+      if (!fs.existsSync(full) || !fs.statSync(full).isFile()) continue;
+      const original = fs.readFileSync(full, 'utf-8');
+      let count = 0;
+      const next = original.replace(regex, () => {
+        count += 1;
+        return replacement;
+      });
+      if (count > 0 && next !== original) {
+        fs.writeFileSync(full, next, 'utf-8');
+        filesModified += 1;
+        totalReplacements += count;
+        updatedFiles.push({
+          path: path.relative(root, full).split(path.sep).join('/'),
+          content: next,
+        });
+      }
+    } catch {
+      // Skip invalid or non-confined path
+    }
+  }
+
+  return { filesModified, totalReplacements, updatedFiles };
+}
+

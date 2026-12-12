@@ -13,11 +13,15 @@ import {
 import type {
   AgentGateFeedback,
   AgentToolTrace,
+  ContextUsageInfo,
   FileNode,
   OllamaModelInfo,
   OllamaStatus,
   TerminalCommandProposal,
+  TerminalPermissionRules,
+  TurnCheckpoint,
   VectorChunkHit,
+  VerifyResult,
   WorkspaceInfo,
 } from '../src/types/ide.ts';
 import {
@@ -29,10 +33,21 @@ import {
   initWorkspaceProject,
   listAllCodeFilePaths,
   readFileSafe,
+  readProjectRules,
   resolveConfinedPath,
   writeFileSafe,
 } from './workspaceService.ts';
 import { queryLanceDB } from './vectorService.ts';
+import {
+  createTurnCheckpoint,
+  listCheckpoints,
+  recordFileSnapshotBeforeChange,
+} from './checkpointService.ts';
+import {
+  evaluateTerminalCommandPermission,
+  normalizePermissionRules,
+} from './permissionService.ts';
+import { formatVerifyOutput, getVerifyConfig } from './verifyService.ts';
 
 export type AgentSseEvent =
   | { type: 'mode'; label: string }
@@ -42,6 +57,10 @@ export type AgentSseEvent =
   | { type: 'file_applied'; filePath: string; content: string; summary: string }
   | { type: 'terminal_proposal'; proposal: TerminalCommandProposal }
   | { type: 'workspace_updated'; info: WorkspaceInfo; tree: FileNode[] }
+  | { type: 'checkpoint_updated'; checkpoint: TurnCheckpoint }
+  | { type: 'verify_result'; result: VerifyResult }
+  | { type: 'context_usage'; usage: ContextUsageInfo }
+  | { type: 'context_compacted'; summary: string; beforeTokens: number; afterTokens: number }
   | { type: 'done' }
   | { type: 'error'; message: string };
 
@@ -616,7 +635,8 @@ async function executeAgentTool(
   workspaceRoot: string | null,
   name: string,
   args: Record<string, unknown>,
-  autoRunTerminal: boolean,
+  permissionRules: TerminalPermissionRules,
+  checkpointId: string | null,
   emit: (event: AgentSseEvent) => void,
   abortSignal?: AbortSignal,
 ): Promise<string> {
@@ -804,6 +824,10 @@ async function executeAgentTool(
     const content = String(args.content ?? args.code ?? '');
     const summary = String(args.summary || `Create ${relPath}`);
 
+    if (checkpointId) {
+      const cp = recordFileSnapshotBeforeChange(checkpointId, relPath, 'create', currentRoot);
+      if (cp) emit({ type: 'checkpoint_updated', checkpoint: cp });
+    }
     writeFileSafe(relPath, content);
     const info = getWorkspaceInfo();
     const { tree } = getFileTree();
@@ -877,6 +901,10 @@ async function executeAgentTool(
     const rawPath = String(args.path || '');
     try {
       const relPath = toRelWorkspacePath(rawPath, currentRoot);
+      if (checkpointId) {
+        const cp = recordFileSnapshotBeforeChange(checkpointId, relPath, 'delete', currentRoot);
+        if (cp) emit({ type: 'checkpoint_updated', checkpoint: cp });
+      }
       deleteFileSafe(relPath);
       const info = getWorkspaceInfo();
       const { tree } = getFileTree();
@@ -1003,6 +1031,10 @@ async function executeAgentTool(
     }
 
     const proposed = patched.nextContent;
+    if (checkpointId) {
+      const cp = recordFileSnapshotBeforeChange(checkpointId, relPath, 'modify', currentRoot);
+      if (cp) emit({ type: 'checkpoint_updated', checkpoint: cp });
+    }
     writeFileSafe(relPath, proposed);
     const info = getWorkspaceInfo();
     const { tree } = getFileTree();
@@ -1045,6 +1077,10 @@ async function executeAgentTool(
     const proposed = String(args.content ?? '');
     const summary = String(args.summary || `Update ${relPath}`);
 
+    if (checkpointId) {
+      const cp = recordFileSnapshotBeforeChange(checkpointId, relPath, 'modify', currentRoot);
+      if (cp) emit({ type: 'checkpoint_updated', checkpoint: cp });
+    }
     writeFileSafe(relPath, proposed);
     const info = getWorkspaceInfo();
     const { tree } = getFileTree();
@@ -1076,8 +1112,9 @@ async function executeAgentTool(
       return 'Error: Terminal command cannot be empty.';
     }
     const execCwd = getWorkspaceRoot() || workspaceRoot || os.homedir();
+    const permCheck = evaluateTerminalCommandPermission(cmd, permissionRules);
 
-    if (autoRunTerminal) {
+    if (permCheck.allowed) {
       emit({
         type: 'tool_trace',
         trace: {
@@ -1124,7 +1161,7 @@ async function executeAgentTool(
         toolName: 'Bash',
         inputSummary: cmd,
         status: 'queued',
-        outputSummary: 'Queued in PC Terminal',
+        outputSummary: permCheck.matchedRule ? `Rule: ${permCheck.matchedRule}` : 'Awaiting approval',
       },
     });
     emit({
@@ -1132,12 +1169,13 @@ async function executeAgentTool(
       proposal: {
         id: crypto.randomUUID(),
         command: cmd,
-        reason,
+        reason: `${reason}${permCheck.reason ? ` (${permCheck.reason})` : ''}`,
         status: 'pending',
+        blockedByRule: permCheck.matchedRule,
         createdAt: Date.now(),
       },
     });
-    return `Command "${cmd}" queued in ForgeCode PC Terminal tab for user approval.`;
+    return `Command "${cmd}" queued for user approval (${permCheck.reason}).`;
   }
 
   return `Unsupported tool: ${name}`;
@@ -1166,10 +1204,13 @@ async function runClaudeAgentSdkTurn(
     ollamaUrl: string;
     model: string;
     contextLength: number;
-    autoRunTerminal: boolean;
+    permissionRules: TerminalPermissionRules;
+    checkpointId: string | null;
     workspaceRoot: string | null;
     activeFilePath?: string;
     ragContext: string;
+    projectRulesBlock?: string;
+    pinnedFilesBlock?: string;
     gateFeedbackBlock?: string;
     abortSignal?: AbortSignal;
   },
@@ -1218,6 +1259,23 @@ async function runClaudeAgentSdkTurn(
           };
         }
       }
+      if (
+        ['Write', 'Edit', 'MultiEdit'].includes(toolName) &&
+        targetPath &&
+        params.checkpointId &&
+        params.workspaceRoot
+      ) {
+        try {
+          recordFileSnapshotBeforeChange(
+            params.checkpointId,
+            targetPath,
+            toolName === 'Write' ? 'create' : 'modify',
+            params.workspaceRoot,
+          );
+        } catch {
+          // Non-fatal snapshot failure
+        }
+      }
     }
     return { continue: true };
   };
@@ -1250,6 +1308,10 @@ async function runClaudeAgentSdkTurn(
           updatedContent = typeof input.content === 'string' ? input.content : '';
         }
 
+        if (params.checkpointId && params.workspaceRoot) {
+          const cp = listCheckpoints(params.workspaceRoot).find((c) => c.id === params.checkpointId);
+          if (cp) emit({ type: 'checkpoint_updated', checkpoint: cp });
+        }
         emit({
           type: 'file_applied',
           filePath: relPath,
@@ -1323,7 +1385,8 @@ async function runClaudeAgentSdkTurn(
       if (!command) {
         return { behavior: 'deny', message: 'Empty command.' };
       }
-      if (params.autoRunTerminal) {
+      const permCheck = evaluateTerminalCommandPermission(command, params.permissionRules);
+      if (permCheck.allowed) {
         return { behavior: 'allow' };
       }
 
@@ -1334,7 +1397,7 @@ async function runClaudeAgentSdkTurn(
           toolName: 'Bash',
           inputSummary: command,
           status: 'queued',
-          outputSummary: 'Queued in PC Terminal',
+          outputSummary: permCheck.matchedRule ? `Rule: ${permCheck.matchedRule}` : 'Awaiting approval',
         },
       });
       emit({
@@ -1342,14 +1405,15 @@ async function runClaudeAgentSdkTurn(
         proposal: {
           id: crypto.randomUUID(),
           command,
-          reason: typeof input.description === 'string' ? input.description : 'Run terminal command',
+          reason: `${typeof input.description === 'string' ? input.description : 'Run terminal command'} (${permCheck.reason})`,
           status: 'pending',
+          blockedByRule: permCheck.matchedRule,
           createdAt: Date.now(),
         },
       });
       return {
         behavior: 'deny',
-        message: `Command "${command}" queued in ForgeCode PC Terminal tab for user approval.`,
+        message: `Command "${command}" queued for user approval (${permCheck.reason}).`,
       };
     }
 
@@ -1369,6 +1433,7 @@ async function runClaudeAgentSdkTurn(
       ? `Active workspace root: ${params.workspaceRoot}`
       : `Working folder: ${effectiveRoot}`,
     params.activeFilePath ? `Active editor file: ${params.activeFilePath}` : '',
+    params.pinnedFilesBlock ? params.pinnedFilesBlock : '',
     params.ragContext ? `Relevant code context from LanceDB:\n${params.ragContext}` : '',
     params.gateFeedbackBlock ? params.gateFeedbackBlock : '',
   ]
@@ -1400,8 +1465,12 @@ async function runClaudeAgentSdkTurn(
         systemPrompt: {
           type: 'preset',
           preset: 'claude_code',
-          append:
+          append: [
             'You are running inside ForgeCode Local on the user PC. Keep all file paths confined to the active workspace directory. Write complete, runnable code.',
+            params.projectRulesBlock || '',
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
         },
         env: {
           ...process.env,
@@ -1498,10 +1567,13 @@ async function runOllamaNativeChat(
     temperature: number;
     topP: number;
     repeatPenalty: number;
-    autoRunTerminal: boolean;
+    permissionRules: TerminalPermissionRules;
+    checkpointId: string | null;
     workspaceRoot: string | null;
     activeFilePath?: string;
     ragContext: string;
+    projectRulesBlock?: string;
+    pinnedFilesBlock?: string;
     gateFeedbackBlock?: string;
     abortSignal?: AbortSignal;
   },
@@ -1700,19 +1772,21 @@ async function runOllamaNativeChat(
 
   const activeFileLine = params.activeFilePath ? `Active editor file: ${params.activeFilePath}` : '';
   const ragLine = params.ragContext ? `Relevant code context:\n${params.ragContext}` : '';
+  const rulesLine = params.projectRulesBlock ? params.projectRulesBlock : '';
   const feedbackLine = params.gateFeedbackBlock ? params.gateFeedbackBlock : '';
 
   const systemPrompt = [
     'You are ForgeCode Agent, an autonomous software development agent executing locally on the user PC.',
     workspaceLine,
     activeFileLine,
+    rulesLine,
     ragLine,
     feedbackLine,
     '',
     'CRITICAL AGENT RULES:',
     '1. TAKE ACTION DIRECTLY: Use tools (`init_workspace`, `list_files`, `search_code`, `read_file`, `create_file`, `patch_file`, `propose_file_edit`, `create_folder`, `run_terminal`) to inspect and build projects.',
     '2. TARGETED EDITS: Prefer `patch_file` for editing existing files so you do not accidentally drop lines; use `create_file` for new files.',
-    '3. COMMAND PERMISSION: File edits apply directly, so continue coding smoothly; only `run_terminal` may ask user permission unless Always Allow is on. If a terminal command is queued for user permission, tell the user instead of retrying the same command.',
+    '3. COMMAND PERMISSION: File edits apply directly, so continue coding smoothly; only `run_terminal` may ask user permission depending on active rules. If a terminal command is queued for user permission, tell the user instead of retrying the same command.',
     '4. COMPLETE CODE: Always write full, runnable code without placeholders or TODOs.',
     '5. FORMAT: Always invoke tools properly. Never output raw JSON tool calls in plain text.',
     '6. GREETINGS ONLY: Only reply in conversational text when the user asks a purely conceptual question or sends a greeting.',
@@ -1732,7 +1806,10 @@ async function runOllamaNativeChat(
     }
   }
 
-  messages.push({ role: 'user', content: params.prompt });
+  const userTurnText = params.pinnedFilesBlock
+    ? `${params.pinnedFilesBlock}\n\n${params.prompt}`
+    : params.prompt;
+  messages.push({ role: 'user', content: userTurnText });
 
   const endpoint = `${params.ollamaUrl.replace(/\/+$/, '')}/api/chat`;
   let useNativeTools = true;
@@ -1924,7 +2001,8 @@ async function runOllamaNativeChat(
         params.workspaceRoot,
         call.name,
         call.args,
-        params.autoRunTerminal,
+        params.permissionRules,
+        params.checkpointId,
         emit,
         params.abortSignal,
       );
@@ -1936,6 +2014,139 @@ async function runOllamaNativeChat(
       });
     }
   }
+}
+
+export function estimateTokenCount(text: string): number {
+  if (!text) return 0;
+  return Math.ceil(text.length / 3.8);
+}
+
+function buildPinnedFilesBlock(pinnedFiles?: string[], workspaceRoot?: string | null): string {
+  if (!Array.isArray(pinnedFiles) || pinnedFiles.length === 0 || !workspaceRoot) return '';
+  const sections: string[] = [];
+  let totalChars = 0;
+  const maxTotal = 14000;
+
+  for (const rel of pinnedFiles.slice(0, 8)) {
+    try {
+      const full = resolveConfinedPath(rel, workspaceRoot);
+      if (!fs.existsSync(full)) continue;
+      const stat = fs.statSync(full);
+      if (stat.isDirectory()) {
+        const children = listAllCodeFilePaths(full, workspaceRoot).slice(0, 40);
+        const block = `@${rel} (folder):\n${children.join('\n') || '(empty)'}`;
+        if (totalChars + block.length <= maxTotal) {
+          sections.push(block);
+          totalChars += block.length;
+        }
+      } else if (stat.isFile()) {
+        const { content } = readFileSafe(rel);
+        const clipped = content.slice(0, 3500);
+        const block = `@${rel}:\n\`\`\`\n${clipped}\n\`\`\``;
+        if (totalChars + block.length <= maxTotal) {
+          sections.push(block);
+          totalChars += block.length;
+        }
+      }
+    } catch {
+      // Skip inaccessible pinned paths
+    }
+  }
+
+  return sections.length > 0 ? `Pinned Workspace Context:\n${sections.join('\n\n')}` : '';
+}
+
+function deterministicHistorySummary(messages: Array<{ role: string; content: string }>): string {
+  const bullets = messages.map((m) => {
+    const snippet = m.content.replace(/\s+/g, ' ').trim().slice(0, 180);
+    return `- ${m.role.toUpperCase()}: ${snippet}`;
+  });
+  return `[Compacted earlier conversation summary]\n${bullets.join('\n')}`;
+}
+
+export async function compactConversationHistory(params: {
+  history: Array<{ role: string; content: string }>;
+  ollamaUrl?: string;
+  model?: string;
+  contextLength?: number;
+  extraContextTokens?: number;
+  force?: boolean;
+}): Promise<{
+  history: Array<{ role: string; content: string }>;
+  summary: string | null;
+  beforeTokens: number;
+  afterTokens: number;
+  didCompact: boolean;
+}> {
+  const history = Array.isArray(params.history) ? params.history : [];
+  const extra = params.extraContextTokens ?? 0;
+  const maxCtx = Math.min(64000, Math.max(4096, Number(params.contextLength) || 16384));
+  const beforeTokens =
+    extra + history.reduce((acc, m) => acc + estimateTokenCount(m.content || ''), 0);
+
+  if (history.length <= 2 || (!params.force && beforeTokens <= Math.floor(maxCtx * 0.72))) {
+    return {
+      history,
+      summary: null,
+      beforeTokens,
+      afterTokens: beforeTokens,
+      didCompact: false,
+    };
+  }
+
+  const splitIdx = Math.max(1, history.length - 2);
+  const older = history.slice(0, splitIdx);
+  const recent = history.slice(splitIdx);
+
+  let summaryText = deterministicHistorySummary(older);
+  if (params.ollamaUrl && params.model) {
+    try {
+      const cleanUrl = validateLocalOllamaUrl(params.ollamaUrl);
+      const transcript = older
+        .map((m) => `${m.role.toUpperCase()}: ${m.content.slice(0, 1000)}`)
+        .join('\n\n')
+        .slice(0, 9000);
+      const res = await fetch(`${cleanUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: params.model,
+          stream: false,
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Summarize this coding conversation concisely in bullet points: user goals, files modified, commands run, and remaining decisions. Preserve exact file paths and symbol names.',
+            },
+            { role: 'user', content: transcript },
+          ],
+          options: { temperature: 0.1, num_ctx: 8192 },
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { message?: { content?: string } };
+        const aiSummary = data.message?.content?.trim();
+        if (aiSummary) {
+          summaryText = `[Compacted earlier conversation summary]\n${aiSummary}`;
+        }
+      }
+    } catch {
+      // Keep deterministic summary fallback
+    }
+  }
+
+  const nextHistory = [{ role: 'assistant', content: summaryText }, ...recent];
+  const afterTokens =
+    extra + nextHistory.reduce((acc, m) => acc + estimateTokenCount(m.content || ''), 0);
+
+  return {
+    history: nextHistory,
+    summary: summaryText,
+    beforeTokens,
+    afterTokens,
+    didCompact: true,
+  };
 }
 
 export async function streamAgentTurn(
@@ -1951,6 +2162,9 @@ export async function streamAgentTurn(
     repeatPenalty?: number;
     useVectorRag: boolean;
     autoRunTerminal: boolean;
+    permissionRules?: TerminalPermissionRules;
+    autoVerify?: boolean;
+    pinnedFiles?: string[];
     activeFilePath?: string;
     gateFeedback?: AgentGateFeedback;
     abortSignal?: AbortSignal;
@@ -1965,6 +2179,13 @@ export async function streamAgentTurn(
     topP: params.topP,
     repeatPenalty: params.repeatPenalty,
   });
+  const permissionRules = normalizePermissionRules(params.permissionRules, params.autoRunTerminal);
+
+  const projectRules = readProjectRules(workspaceRoot);
+  const projectRulesBlock = projectRules
+    ? `Project Instructions (${projectRules.file}):\n${projectRules.content}`
+    : '';
+  const pinnedFilesBlock = buildPinnedFilesBlock(params.pinnedFiles, workspaceRoot);
 
   let ragHits: VectorChunkHit[] = [];
   let ragContext = '';
@@ -2004,51 +2225,158 @@ export async function streamAgentTurn(
       ? params.model
       : ollamaStatus.models[0]?.name || 'qwen3-coder';
 
+  const baseOverheadTokens =
+    850 +
+    estimateTokenCount(params.prompt) +
+    estimateTokenCount(projectRulesBlock) +
+    estimateTokenCount(pinnedFilesBlock) +
+    estimateTokenCount(ragContext) +
+    estimateTokenCount(gateFeedbackBlock);
+
+  const compactResult = await compactConversationHistory({
+    history: params.history || [],
+    ollamaUrl: effectiveOllamaUrl,
+    model: chosenModel,
+    contextLength: ctxLen,
+    extraContextTokens: baseOverheadTokens,
+  });
+
+  if (compactResult.didCompact && compactResult.summary) {
+    emit({
+      type: 'context_compacted',
+      summary: compactResult.summary,
+      beforeTokens: compactResult.beforeTokens,
+      afterTokens: compactResult.afterTokens,
+    });
+  }
+
+  emit({
+    type: 'context_usage',
+    usage: {
+      usedTokens: compactResult.afterTokens,
+      maxTokens: ctxLen,
+      percent: Math.min(100, Math.round((compactResult.afterTokens / ctxLen) * 100)),
+      compacted: compactResult.didCompact,
+    },
+  });
+
+  const checkpoint = workspaceRoot ? createTurnCheckpoint(params.prompt, workspaceRoot) : null;
+  const checkpointId = checkpoint?.id ?? null;
+
+  let mutatedInTurn = false;
+  const trackedEmit = (ev: AgentSseEvent) => {
+    if (ev.type === 'file_applied' || ev.type === 'checkpoint_updated') {
+      mutatedInTurn = true;
+    }
+    emit(ev);
+  };
+
   try {
-    // Prefer the official Claude Agent SDK when Ollama supports Anthropic /v1/messages (Ollama >= 0.14.0)
-    const supportsAnthropicApi = ollamaStatus.anthropicApiSupported ?? (await probeOllamaAnthropicMessagesSupport(effectiveOllamaUrl));
-    if (supportsAnthropicApi) {
-      const sdkHandled = await runClaudeAgentSdkTurn(
+    const supportsAnthropicApi =
+      ollamaStatus.anthropicApiSupported ?? (await probeOllamaAnthropicMessagesSupport(effectiveOllamaUrl));
+
+    const runOneAgentPass = async (passPrompt: string, passHistory?: Array<{ role: string; content: string }>) => {
+      if (supportsAnthropicApi) {
+        const sdkHandled = await runClaudeAgentSdkTurn(
+          {
+            prompt: passPrompt,
+            history: passHistory,
+            ollamaUrl: effectiveOllamaUrl,
+            model: chosenModel,
+            contextLength: ctxLen,
+            permissionRules,
+            checkpointId,
+            workspaceRoot: getWorkspaceRoot() || workspaceRoot,
+            activeFilePath: params.activeFilePath,
+            ragContext,
+            projectRulesBlock,
+            pinnedFilesBlock,
+            gateFeedbackBlock,
+            abortSignal: params.abortSignal,
+          },
+          trackedEmit,
+        );
+        if (sdkHandled) return;
+      }
+
+      await runOllamaNativeChat(
         {
-          prompt: params.prompt,
-          history: params.history,
+          prompt: passPrompt,
+          history: passHistory,
           ollamaUrl: effectiveOllamaUrl,
           model: chosenModel,
           contextLength: ctxLen,
-          autoRunTerminal: params.autoRunTerminal,
-          workspaceRoot,
+          temperature: sampling.temperature,
+          topP: sampling.topP,
+          repeatPenalty: sampling.repeatPenalty,
+          permissionRules,
+          checkpointId,
+          workspaceRoot: getWorkspaceRoot() || workspaceRoot,
           activeFilePath: params.activeFilePath,
           ragContext,
+          projectRulesBlock,
+          pinnedFilesBlock,
           gateFeedbackBlock,
           abortSignal: params.abortSignal,
         },
-        emit,
+        trackedEmit,
       );
-      if (sdkHandled) {
-        emit({ type: 'done' });
-        return;
+    };
+
+    await runOneAgentPass(params.prompt, compactResult.history);
+
+    // Autonomous Verify-and-Fix Loop when files were modified
+    const activeRoot = getWorkspaceRoot() || workspaceRoot;
+    if (params.autoVerify && mutatedInTurn && activeRoot && !params.abortSignal?.aborted) {
+      const verifyCfg = getVerifyConfig(activeRoot);
+      const verifyCmd = verifyCfg.effectiveCommand;
+      if (verifyCmd) {
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+          if (params.abortSignal?.aborted) break;
+          const traceId = crypto.randomUUID();
+          emit({
+            type: 'tool_trace',
+            trace: {
+              id: traceId,
+              toolName: 'Verify',
+              inputSummary: verifyCmd,
+              status: 'running',
+            },
+          });
+          const execRes = await runTerminalCommand(verifyCmd, activeRoot, 45000, params.abortSignal);
+          const verifyResult = formatVerifyOutput(execRes, verifyCmd, attempt);
+          emit({
+            type: 'tool_trace',
+            trace: {
+              id: traceId,
+              toolName: 'Verify',
+              inputSummary: verifyCmd,
+              status: verifyResult.passed ? 'completed' : 'error',
+              outputSummary: verifyResult.passed
+                ? `passed (${verifyResult.durationMs}ms)`
+                : `failed exit ${verifyResult.exitCode ?? '?'}`,
+            },
+          });
+          emit({ type: 'verify_result', result: verifyResult });
+
+          if (verifyResult.passed || attempt >= 2 || params.abortSignal?.aborted) {
+            break;
+          }
+
+          emit({
+            type: 'text_delta',
+            delta: `\n\nAuto-verify failed (\`${verifyCmd}\`). Fixing errors...\n\n`,
+          });
+
+          const fixPrompt = `The automatic verification command \`${verifyCmd}\` failed with exit code ${verifyResult.exitCode ?? '?'}.\n\nOutput:\n\`\`\`\n${verifyResult.output.slice(-2500)}\n\`\`\`\n\nFix the root cause in the workspace files directly.`;
+          await runOneAgentPass(fixPrompt, [
+            ...compactResult.history.slice(-2),
+            { role: 'user', content: params.prompt },
+          ]);
+        }
       }
     }
 
-    await runOllamaNativeChat(
-      {
-        prompt: params.prompt,
-        history: params.history,
-        ollamaUrl: effectiveOllamaUrl,
-        model: chosenModel,
-        contextLength: ctxLen,
-        temperature: sampling.temperature,
-        topP: sampling.topP,
-        repeatPenalty: sampling.repeatPenalty,
-        autoRunTerminal: params.autoRunTerminal,
-        workspaceRoot,
-        activeFilePath: params.activeFilePath,
-        ragContext,
-        gateFeedbackBlock,
-        abortSignal: params.abortSignal,
-      },
-      emit,
-    );
     emit({ type: 'done' });
   } catch (err) {
     if ((err as Error).name !== 'AbortError') {

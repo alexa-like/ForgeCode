@@ -10,7 +10,9 @@ import {
   getWorkspaceInfo,
   getWorkspaceRoot,
   readFileSafe,
+  replaceInWorkspace,
   resolveConfinedPath,
+  searchWorkspaceFiles,
   setWorkspaceRoot,
   writeFileSafe,
 } from './server/workspaceService.ts';
@@ -21,13 +23,49 @@ import {
 } from './server/vectorService.ts';
 import {
   checkOllamaStatus,
+  compactConversationHistory,
   runTerminalCommand,
   streamAgentTurn,
-  streamTerminalCommand,
   validateLocalOllamaUrl,
   warmupOllamaModel,
 } from './server/agentService.ts';
-import type { AgentGateFeedback } from './src/types/ide.ts';
+import { listCheckpoints, restoreTurnCheckpoint } from './server/checkpointService.ts';
+import { formatVerifyOutput, getVerifyConfig, setCustomVerifyCommand } from './server/verifyService.ts';
+import {
+  deleteWorkspaceSession,
+  getWorkspaceSession,
+  listWorkspaceSessions,
+  saveWorkspaceSession,
+} from './server/sessionService.ts';
+import {
+  clearStoppedBackgroundProcesses,
+  listBackgroundProcesses,
+  runInteractiveStreamCommand,
+  startBackgroundProcess,
+  stopBackgroundProcess,
+  writeStdinToProcess,
+} from './server/terminalManager.ts';
+import {
+  checkoutGitBranch,
+  commitGitChanges,
+  discardGitFile,
+  generateCommitMessageWithOllama,
+  getGitDiff,
+  getGitStatus,
+  initGitRepo,
+  stageGitFiles,
+  unstageGitFiles,
+} from './server/gitService.ts';
+import {
+  configureWatcherVectorSettings,
+  ensureWorkspaceWatcher,
+  subscribeWorkspaceEvents,
+} from './server/watcherService.ts';
+import type {
+  AgentGateFeedback,
+  ChatSessionRecord,
+  TerminalPermissionRules,
+} from './src/types/ide.ts';
 
 const PORT = 3000;
 
@@ -231,10 +269,69 @@ async function bootstrap() {
     try {
       const { rootPath } = req.body as { rootPath?: string };
       const info = setWorkspaceRoot(rootPath || '');
+      ensureWorkspaceWatcher();
       const { tree } = getFileTree();
       res.json({ info, tree });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to open workspace' });
+    }
+  });
+
+  app.get('/api/workspace/events', (_req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+
+    const unsubscribe = subscribeWorkspaceEvents((payload) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    });
+
+    const keepAlive = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 20000);
+
+    res.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/workspace/search', (req, res) => {
+    try {
+      const { query, caseSensitive, useRegex } = req.body as {
+        query?: string;
+        caseSensitive?: boolean;
+        useRegex?: boolean;
+      };
+      const hits = searchWorkspaceFiles(String(query || ''), { caseSensitive, useRegex });
+      res.json({ hits });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Workspace search failed' });
+    }
+  });
+
+  app.post('/api/workspace/replace', (req, res) => {
+    try {
+      const { query, replacement, caseSensitive, useRegex, filePaths } = req.body as {
+        query?: string;
+        replacement?: string;
+        caseSensitive?: boolean;
+        useRegex?: boolean;
+        filePaths?: string[];
+      };
+      const result = replaceInWorkspace(String(query || ''), String(replacement ?? ''), {
+        caseSensitive,
+        useRegex,
+        filePaths,
+      });
+      const { tree } = getFileTree();
+      res.json({ ...result, tree });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Workspace replace failed' });
     }
   });
 
@@ -290,7 +387,7 @@ async function bootstrap() {
     }
   });
 
-  // Live streaming PC Terminal runner with abort-kill support
+  // Live streaming PC Terminal runner with interactive stdin + abort-kill support
   app.post('/api/terminal/stream', async (req, res) => {
     const { command } = req.body as { command?: string };
     if (!command || !command.trim()) {
@@ -317,7 +414,7 @@ async function bootstrap() {
 
     try {
       const cwd = getWorkspaceRoot() || os.homedir();
-      await streamTerminalCommand(command.trim(), cwd, sendEvent, abortController.signal);
+      await runInteractiveStreamCommand(command.trim(), cwd, sendEvent, abortController.signal);
     } catch (err) {
       sendEvent({
         type: 'error',
@@ -328,6 +425,57 @@ async function bootstrap() {
         res.end();
       }
     }
+  });
+
+  app.post('/api/terminal/stdin', (req, res) => {
+    const { processId, input } = req.body as { processId?: string; input?: string };
+    if (!processId || typeof input !== 'string') {
+      res.status(400).json({ error: 'processId and input are required.' });
+      return;
+    }
+    const ok = writeStdinToProcess(processId, input);
+    if (!ok) {
+      res.status(404).json({ error: 'Interactive process is no longer active.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/terminal/background', (_req, res) => {
+    res.json({ processes: listBackgroundProcesses() });
+  });
+
+  app.post('/api/terminal/background/start', (req, res) => {
+    try {
+      const { command } = req.body as { command?: string };
+      if (!command || !command.trim()) {
+        res.status(400).json({ error: 'Command cannot be empty.' });
+        return;
+      }
+      const cwd = getWorkspaceRoot() || os.homedir();
+      const proc = startBackgroundProcess(command, cwd);
+      res.json({ process: proc, processes: listBackgroundProcesses() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start process' });
+    }
+  });
+
+  app.post('/api/terminal/background/stop', (req, res) => {
+    try {
+      const { id } = req.body as { id?: string };
+      if (!id) {
+        res.status(400).json({ error: 'Process id is required.' });
+        return;
+      }
+      const proc = stopBackgroundProcess(id);
+      res.json({ process: proc, processes: listBackgroundProcesses() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to stop process' });
+    }
+  });
+
+  app.post('/api/terminal/background/clear', (_req, res) => {
+    res.json({ processes: clearStoppedBackgroundProcesses() });
   });
 
   // LanceDB vector endpoints
@@ -343,6 +491,7 @@ async function bootstrap() {
         embeddingModel?: string;
       };
       const cleanUrl = validateLocalOllamaUrl(ollamaUrl || 'http://127.0.0.1:11434');
+      configureWatcherVectorSettings(cleanUrl, embeddingModel || 'nomic-embed-text');
       const stats = await indexWorkspaceToLanceDB(cleanUrl, embeddingModel || 'nomic-embed-text');
       res.json(stats);
     } catch (err) {
@@ -400,6 +549,209 @@ async function bootstrap() {
     res.json(result);
   });
 
+  // Checkpoints, verification, sessions, and Git routes
+  app.get('/api/checkpoints', (_req, res) => {
+    res.json({ checkpoints: listCheckpoints() });
+  });
+
+  app.post('/api/checkpoints/restore', (req, res) => {
+    try {
+      const { checkpointId } = req.body as { checkpointId?: string };
+      if (!checkpointId) {
+        res.status(400).json({ error: 'checkpointId is required.' });
+        return;
+      }
+      const result = restoreTurnCheckpoint(checkpointId);
+      const { tree } = getFileTree();
+      const info = getWorkspaceInfo();
+      res.json({ ...result, info, tree });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Restore checkpoint failed' });
+    }
+  });
+
+  app.get('/api/workspace/verify-config', (_req, res) => {
+    res.json(getVerifyConfig());
+  });
+
+  app.post('/api/workspace/verify-config', (req, res) => {
+    try {
+      const { customCommand } = req.body as { customCommand?: string };
+      res.json(setCustomVerifyCommand(String(customCommand || '')));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save verify command' });
+    }
+  });
+
+  app.post('/api/workspace/verify', async (req, res) => {
+    try {
+      const root = getWorkspaceRoot();
+      if (!root) {
+        res.status(400).json({ error: 'Open a workspace folder first.' });
+        return;
+      }
+      const { command } = req.body as { command?: string };
+      const cfg = getVerifyConfig(root);
+      const cmd = (command || cfg.effectiveCommand || '').trim();
+      if (!cmd) {
+        res.status(400).json({ error: 'No verification command detected or configured.' });
+        return;
+      }
+      const execRes = await runTerminalCommand(cmd, root, 45000);
+      res.json({ result: formatVerifyOutput(execRes, cmd, 1) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Verification failed' });
+    }
+  });
+
+  app.get('/api/sessions', (_req, res) => {
+    res.json({ sessions: listWorkspaceSessions() });
+  });
+
+  app.get('/api/sessions/:id', (req, res) => {
+    const session = getWorkspaceSession(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found.' });
+      return;
+    }
+    res.json({ session });
+  });
+
+  app.post('/api/sessions', (req, res) => {
+    try {
+      const session = req.body as ChatSessionRecord;
+      const sessions = saveWorkspaceSession(session);
+      res.json({ sessions });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save session' });
+    }
+  });
+
+  app.delete('/api/sessions/:id', (req, res) => {
+    try {
+      const sessions = deleteWorkspaceSession(req.params.id);
+      res.json({ sessions });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete session' });
+    }
+  });
+
+  app.get('/api/git/status', async (_req, res) => {
+    try {
+      res.json(await getGitStatus());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Git status failed' });
+    }
+  });
+
+  app.post('/api/git/init', async (_req, res) => {
+    try {
+      res.json(await initGitRepo());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Git init failed' });
+    }
+  });
+
+  app.get('/api/git/diff', async (req, res) => {
+    try {
+      const relPath = typeof req.query.path === 'string' ? req.query.path : undefined;
+      const staged = req.query.staged === 'true';
+      const diff = await getGitDiff(relPath, staged);
+      res.json({ diff });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Git diff failed' });
+    }
+  });
+
+  app.post('/api/git/stage', async (req, res) => {
+    try {
+      const { paths } = req.body as { paths?: string[] };
+      res.json(await stageGitFiles(paths));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Git stage failed' });
+    }
+  });
+
+  app.post('/api/git/unstage', async (req, res) => {
+    try {
+      const { paths } = req.body as { paths?: string[] };
+      res.json(await unstageGitFiles(paths));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Git unstage failed' });
+    }
+  });
+
+  app.post('/api/git/discard', async (req, res) => {
+    try {
+      const { path: relPath, untracked } = req.body as { path?: string; untracked?: boolean };
+      if (!relPath) {
+        res.status(400).json({ error: 'path is required.' });
+        return;
+      }
+      const status = await discardGitFile(relPath, Boolean(untracked));
+      const { tree } = getFileTree();
+      res.json({ status, tree });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Git discard failed' });
+    }
+  });
+
+  app.post('/api/git/checkout', async (req, res) => {
+    try {
+      const { branch, create } = req.body as { branch?: string; create?: boolean };
+      if (!branch) {
+        res.status(400).json({ error: 'branch is required.' });
+        return;
+      }
+      const status = await checkoutGitBranch(branch, Boolean(create));
+      const { tree } = getFileTree();
+      res.json({ status, tree });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Git checkout failed' });
+    }
+  });
+
+  app.post('/api/git/commit', async (req, res) => {
+    try {
+      const { message } = req.body as { message?: string };
+      res.json(await commitGitChanges(String(message || '')));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Git commit failed' });
+    }
+  });
+
+  app.post('/api/git/generate-commit-msg', async (req, res) => {
+    try {
+      const { ollamaUrl, model } = req.body as { ollamaUrl?: string; model?: string };
+      const cleanUrl = validateLocalOllamaUrl(ollamaUrl || 'http://127.0.0.1:11434');
+      const message = await generateCommitMessageWithOllama(cleanUrl, model || 'qwen3-coder');
+      res.json({ message });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to generate commit message' });
+    }
+  });
+
+  app.post('/api/agent/compact', async (req, res) => {
+    try {
+      const { history, ollamaUrl, model, contextLength } = req.body as {
+        history?: Array<{ role: string; content: string }>;
+        ollamaUrl?: string;
+        model?: string;
+        contextLength?: number;
+      };
+      const result = await compactConversationHistory({
+        history: Array.isArray(history) ? history : [],
+        ollamaUrl,
+        model,
+        contextLength,
+        force: true,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Context compaction failed' });
+    }
+  });
+
   // Claude Agent SDK -> Ollama SSE stream
   app.post('/api/agent/stream', async (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -432,6 +784,9 @@ async function bootstrap() {
         repeatPenalty,
         useVectorRag,
         autoRunTerminal,
+        permissionRules,
+        autoVerify,
+        pinnedFiles,
         activeFilePath,
         gateFeedback,
       } = req.body as {
@@ -446,6 +801,9 @@ async function bootstrap() {
         repeatPenalty?: number;
         useVectorRag?: boolean;
         autoRunTerminal?: boolean;
+        permissionRules?: TerminalPermissionRules;
+        autoVerify?: boolean;
+        pinnedFiles?: string[];
         activeFilePath?: string;
         gateFeedback?: AgentGateFeedback;
       };
@@ -455,6 +813,11 @@ async function bootstrap() {
         res.end();
         return;
       }
+
+      configureWatcherVectorSettings(
+        ollamaUrl || 'http://127.0.0.1:11434',
+        embeddingModel || 'nomic-embed-text',
+      );
 
       await streamAgentTurn(
         {
@@ -469,6 +832,9 @@ async function bootstrap() {
           repeatPenalty,
           useVectorRag: useVectorRag !== false,
           autoRunTerminal: Boolean(autoRunTerminal),
+          permissionRules,
+          autoVerify: Boolean(autoVerify),
+          pinnedFiles: Array.isArray(pinnedFiles) ? pinnedFiles : undefined,
           activeFilePath,
           gateFeedback,
           abortSignal: abortController.signal,

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import * as lancedb from '@lancedb/lancedb';
@@ -137,6 +138,35 @@ function getStatsFilePath(workspaceRoot: string): string {
   return path.join(workspaceRoot, '.forgecode', 'lancedb-stats.json');
 }
 
+function getHashesFilePath(workspaceRoot: string): string {
+  return path.join(workspaceRoot, '.forgecode', 'vector-hashes.json');
+}
+
+function hashContent(content: string): string {
+  return crypto.createHash('sha1').update(content).digest('hex');
+}
+
+function loadHashes(workspaceRoot: string): Record<string, string> {
+  try {
+    const file = getHashesFilePath(workspaceRoot);
+    if (!fs.existsSync(file)) return {};
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf-8')) as Record<string, string>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveHashes(workspaceRoot: string, hashes: Record<string, string>): void {
+  try {
+    const file = getHashesFilePath(workspaceRoot);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(hashes, null, 2), 'utf-8');
+  } catch {
+    // Non-fatal
+  }
+}
+
 function loadPersistedStats(workspaceRoot: string): VectorIndexStats | null {
   try {
     const file = getStatsFilePath(workspaceRoot);
@@ -236,9 +266,11 @@ export async function indexWorkspaceToLanceDB(
     content: string;
   }> = [];
 
+  const hashes: Record<string, string> = {};
   for (const relPath of filePaths) {
     try {
       const { content } = readFileSafe(relPath);
+      hashes[relPath] = hashContent(content);
       rawChunks.push(...chunkFileContent(relPath, content));
     } catch {
       // Skip unreadable files
@@ -303,7 +335,116 @@ export async function indexWorkspaceToLanceDB(
 
   indexMetadataByWorkspace.set(root, stats);
   savePersistedStats(root, stats);
+  saveHashes(root, hashes);
   return stats;
+}
+
+export async function updateLanceDBIncremental(
+  changedPaths: string[],
+  deletedPaths: string[],
+  ollamaUrl: string,
+  embeddingModel = 'nomic-embed-text',
+): Promise<VectorIndexStats> {
+  const root = getWorkspaceRoot();
+  if (!root) return getVectorStats(embeddingModel);
+
+  const currentStats = getVectorStats(embeddingModel);
+  const dbPath = getDbDirectory(root);
+  if (!currentStats.indexed || !fs.existsSync(dbPath)) {
+    return indexWorkspaceToLanceDB(ollamaUrl, embeddingModel);
+  }
+
+  const hashes = loadHashes(root);
+  const actualChanged: string[] = [];
+  const rawChunks: Array<{
+    id: string;
+    filePath: string;
+    startLine: number;
+    endLine: number;
+    content: string;
+  }> = [];
+
+  for (const relPath of changedPaths) {
+    try {
+      const { content } = readFileSafe(relPath);
+      const nextHash = hashContent(content);
+      if (hashes[relPath] !== nextHash) {
+        hashes[relPath] = nextHash;
+        actualChanged.push(relPath);
+        rawChunks.push(...chunkFileContent(relPath, content));
+      }
+    } catch {
+      // File may have been deleted right after change event
+    }
+  }
+
+  const actualDeleted = deletedPaths.filter((p) => p in hashes);
+  for (const relPath of actualDeleted) {
+    delete hashes[relPath];
+  }
+
+  if (actualChanged.length === 0 && actualDeleted.length === 0) {
+    return currentStats;
+  }
+
+  try {
+    const db = await lancedb.connect(dbPath);
+    const tableNames = await db.tableNames();
+    if (!tableNames.includes(TABLE_NAME)) {
+      return indexWorkspaceToLanceDB(ollamaUrl, embeddingModel);
+    }
+    const table = await db.openTable(TABLE_NAME);
+
+    const pathsToRemove = [...actualChanged, ...actualDeleted];
+    for (const relPath of pathsToRemove) {
+      const escaped = relPath.replace(/'/g, "''");
+      await table.delete(`"filePath" = '${escaped}'`).catch(async () => {
+        await table.delete(`filePath = '${escaped}'`);
+      });
+    }
+
+    if (rawChunks.length > 0) {
+      let usingOllama = currentStats.embeddingMode === 'ollama';
+      let ollamaVectors: Array<number[] | null> = [];
+      if (usingOllama) {
+        ollamaVectors = await mapWithConcurrency(rawChunks, EMBED_CONCURRENCY, (chunk) =>
+          fetchOllamaEmbedding(chunk.content, ollamaUrl, embeddingModel),
+        );
+        if (ollamaVectors.some((v) => !v || v.length === 0)) {
+          // Mode changed or embedding failed -> full rebuild keeps vector dimensions consistent
+          return indexWorkspaceToLanceDB(ollamaUrl, embeddingModel);
+        }
+      }
+
+      const newRows: LanceChunkRow[] = rawChunks.map((chunk, idx) => ({
+        id: chunk.id,
+        filePath: chunk.filePath,
+        startLine: chunk.startLine,
+        endLine: chunk.endLine,
+        content: chunk.content,
+        vector: usingOllama
+          ? (ollamaVectors[idx] as number[])
+          : computeLocalDeterministicVector(chunk.content),
+      }));
+
+      await table.add(newRows);
+    }
+
+    const totalRows = await table.countRows();
+    const nextStats: VectorIndexStats = {
+      ...currentStats,
+      indexed: true,
+      fileCount: Object.keys(hashes).length,
+      chunkCount: totalRows,
+      lastIndexedAt: Date.now(),
+    };
+    indexMetadataByWorkspace.set(root, nextStats);
+    savePersistedStats(root, nextStats);
+    saveHashes(root, hashes);
+    return nextStats;
+  } catch {
+    return indexWorkspaceToLanceDB(ollamaUrl, embeddingModel);
+  }
 }
 
 export async function queryLanceDB(
