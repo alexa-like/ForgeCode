@@ -159,3 +159,102 @@ export interface TerminalEntry {
   timestamp: number;
 }
 
+export type CheckpointFileEntry = {
+  path: string;
+  existedBefore: boolean;
+  snapshotFile: string | null;
+  lastAction: 'create' | 'modify' | 'delete';
+};
+
+export type TurnCheckpoint = {
+  id: string;
+  turnIndex?: number;
+  timestamp?: number;
+  createdAt?: number;
+  promptSummary?: string;
+  description?: string;
+  files: CheckpointFileEntry[];
+  restoredAt?: number | null;
+};
+
+export type GitFileChange = {
+  path: string;
+  status: string;
+  additions?: number;
+  deletions?: number;
+  staged?: boolean;
+  unstaged?: boolean;
+  untracked?: boolean;
+};
+
+export type GitStatusInfo = {
+  isRepo: boolean;
+  gitAvailable?: boolean;
+  branch: string;
+  branches?: string[];
+  ahead?: number;
+  behind?: number;
+  clean?: boolean;
+  changes: GitFileChange[];
+  error?: string;
+};
+
+export type TerminalPermissionMode = 'prompt' | 'allow' | 'deny' | 'rules' | 'ask' | 'always';
+
+export type TerminalPermissionRules = {
+  mode: TerminalPermissionMode;
+  allowPrefixes: string[];
+  denyPrefixes: string[];
+};
+
+export type ChatSessionRecord = {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: AgentMessage[];
+  terminalProposals?: TerminalCommandProposal[];
+};
+
+export type ChatSessionSummary = {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount?: number;
+};
+
+export type BackgroundProcessInfo = {
+  id: string;
+  command: string;
+  cwd?: string;
+  running: boolean;
+  exitCode: number | null;
+  startedAt: number;
+  detectedUrls?: string[];
+  logsTail?: string;
+  pid?: number;
+  status?: 'running' | 'stopped' | 'error';
+};
+
+export type VerifyConfig = {
+  detectedCommand: string | null;
+  customCommand: string;
+  effectiveCommand: string | null;
+  source: 'package.json' | 'cargo' | 'python' | 'custom' | 'none';
+  enabled?: boolean;
+  command?: string;
+  timeoutMs?: number;
+};
+
+export type VerifyResult = {
+  command: string;
+  passed: boolean;
+  exitCode: number | null;
+  output: string;
+  durationMs: number;
+  attempt?: number;
+  success?: boolean;
+};
+
+

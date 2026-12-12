@@ -290,3 +290,13 @@ export async function queryLanceDB(
 
   return { hits, stats };
 }
+
+export async function updateLanceDBIncremental(
+  changedPaths: string[],
+  deletedPaths: string[],
+  ollamaUrl: string,
+  embeddingModel = 'nomic-embed-text',
+): Promise<VectorIndexStats> {
+  return indexWorkspaceToLanceDB(ollamaUrl, embeddingModel);
+}
+
