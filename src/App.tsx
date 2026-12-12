@@ -7,6 +7,11 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, initApiBridge } from './lib/api';
+import {
+  getDirectInstallerHref,
+  getSafeReleasePageUrl,
+  triggerDirectUpdateDownload,
+} from './lib/updates';
 import { AgentPanel } from './components/AgentPanel';
 import { RecentChatsSidebar } from './components/RecentChatsSidebar';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
@@ -755,8 +760,18 @@ export default function App() {
   );
 
   const handleInstallAppUpdate = async () => {
-    if (!updateInfo?.downloadUrl || isInstallingUpdate) return;
+    if (!updateInfo || isInstallingUpdate) return;
     if (!updateInfo.isDesktop) {
+      if (triggerDirectUpdateDownload(updateInfo)) {
+        showToast(
+          `Downloading ${updateInfo.assetName || `ForgeCode v${updateInfo.latestVersion || ''}`.trim()}...`,
+        );
+      } else {
+        openSettings('workspace');
+      }
+      return;
+    }
+    if (!updateInfo.downloadUrl) {
       openSettings('workspace');
       return;
     }
@@ -1403,36 +1418,85 @@ export default function App() {
       </header>
 
       {/* Non-blocking GitHub Release Update Prompt */}
-      {updateInfo?.updateAvailable && !updatePromptDismissed && (
-        <div className="shrink-0 px-4 py-2 border-b border-[var(--fc-border)] bg-[var(--fc-elevated)] flex items-center justify-between gap-4 text-xs">
-          <div className="flex items-center gap-2 min-w-0">
-            <Download className="w-3.5 h-3.5 text-[var(--fc-text)] shrink-0" />
-            <span className="font-medium text-[var(--fc-text)] whitespace-nowrap shrink-0">
-              Update available
-            </span>
-            <span className="font-mono tabular-nums text-[var(--fc-muted)] truncate">
-              v{updateInfo.latestVersion || updateInfo.currentVersion}
-            </span>
+      {updateInfo?.updateAvailable && !updatePromptDismissed && (() => {
+        const directInstallerHref = getDirectInstallerHref(updateInfo);
+        const releasePageUrl = getSafeReleasePageUrl(updateInfo);
+        return (
+          <div className="shrink-0 px-4 py-2 border-b border-[var(--fc-border)] bg-[var(--fc-elevated)] flex items-center justify-between gap-4 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <Download className="w-3.5 h-3.5 text-[var(--fc-text)] shrink-0" />
+              <span className="font-medium text-[var(--fc-text)] whitespace-nowrap shrink-0">
+                Update available
+              </span>
+              <span className="font-mono tabular-nums text-[var(--fc-muted)] truncate">
+                v{updateInfo.latestVersion || updateInfo.currentVersion}
+                {updateInfo.assetName ? ` · ${updateInfo.assetName}` : ''}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {updateInfo.isDesktop && updateInfo.downloadUrl && (
+                <button
+                  type="button"
+                  onClick={handleInstallAppUpdate}
+                  disabled={isInstallingUpdate}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] font-semibold disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>{isInstallingUpdate ? 'Installing...' : 'Update & Restart'}</span>
+                </button>
+              )}
+              {directInstallerHref ? (
+                <a
+                  href={directInstallerHref}
+                  download={updateInfo.assetName || 'ForgeCode-Setup.exe'}
+                  rel="noopener noreferrer"
+                  target={updateInfo.isDesktop ? '_blank' : undefined}
+                  onClick={() => {
+                    if (!updateInfo.isDesktop) {
+                      showToast(
+                        `Downloading ${updateInfo.assetName || `v${updateInfo.latestVersion}`}...`,
+                      );
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    updateInfo.isDesktop
+                      ? 'border border-[var(--fc-border)] text-[var(--fc-text)] hover:bg-[var(--fc-surface)]'
+                      : 'bg-[var(--fc-accent)] text-[var(--fc-accent-fg)]'
+                  }`}
+                >
+                  <Download className="w-3 h-3" />
+                  <span>Download</span>
+                </a>
+              ) : (
+                <a
+                  href={releasePageUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] font-semibold whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>Download Release</span>
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={() => openSettings('workspace')}
+                className="px-2.5 py-1 rounded border border-[var(--fc-border)] text-[var(--fc-text)] hover:bg-[var(--fc-surface)] transition-colors whitespace-nowrap shrink-0"
+              >
+                Details
+              </button>
+              <button
+                type="button"
+                onClick={() => setUpdatePromptDismissed(true)}
+                aria-label="Dismiss update notification"
+                className="p-1 text-[var(--fc-muted)] hover:text-[var(--fc-text)] transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => openSettings('workspace')}
-              className="px-2.5 py-1 rounded border border-[var(--fc-border)] text-[var(--fc-text)] hover:bg-[var(--fc-surface)] transition-colors whitespace-nowrap shrink-0"
-            >
-              Details
-            </button>
-            <button
-              type="button"
-              onClick={() => setUpdatePromptDismissed(true)}
-              aria-label="Dismiss update notification"
-              className="p-1 text-[var(--fc-muted)] hover:text-[var(--fc-text)] transition-colors"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Main Codex Workspace */}
       <div className="flex-1 flex min-h-0">
@@ -1446,6 +1510,8 @@ export default function App() {
             fileCount={workspaceInfo.fileCount}
             updateInfo={updateInfo}
             appVersion={updateInfo?.currentVersion || '0.1.0'}
+            isCheckingUpdates={isCheckingUpdates}
+            onCheckUpdates={() => checkForUpdates(false)}
             onNewChat={handleNewChat}
             onSelectSession={handleSelectSession}
             onRenameSession={handleRenameSession}

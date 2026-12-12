@@ -126,6 +126,42 @@ async function bootstrap() {
     return false;
   }
 
+  const ALLOWED_GITHUB_DOWNLOAD_HOSTS = new Set([
+    'github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+    'github-releases.githubusercontent.com',
+  ]);
+
+  function validateGitHubDownloadUrl(rawUrl: string): URL | null {
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.protocol !== 'https:') return null;
+      if (parsed.username || parsed.password) return null;
+      if (!ALLOWED_GITHUB_DOWNLOAD_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function pickInstallerAsset(
+    assets: Array<{ name?: string; browser_download_url?: string; size?: number }>,
+  ) {
+    const byExt = (ext: string) =>
+      assets.find((a) => (a.name || '').toLowerCase().endsWith(ext));
+    return (
+      byExt('-setup.exe') ||
+      byExt('setup.exe') ||
+      byExt('.exe') ||
+      byExt('.msi') ||
+      byExt('.dmg') ||
+      byExt('.appimage') ||
+      byExt('.deb') ||
+      byExt('.zip')
+    );
+  }
+
   app.get('/api/app/update-check', async (req, res) => {
     const rawRepo = String(req.query.repo || DEFAULT_UPDATE_REPO).trim() || DEFAULT_UPDATE_REPO;
     const repoParts = rawRepo.split('/');
@@ -140,11 +176,15 @@ async function bootstrap() {
           /^[A-Za-z0-9_.-]+$/.test(p),
       );
 
+    const safeRepo = validRepo ? rawRepo : DEFAULT_UPDATE_REPO;
+    const fallbackReleaseUrl = `https://github.com/${safeRepo}/releases`;
+
     if (!validRepo) {
       res.json({
         currentVersion: currentAppVersion,
         latestVersion: null,
         updateAvailable: false,
+        releaseUrl: fallbackReleaseUrl,
         repo: DEFAULT_UPDATE_REPO,
         isDesktop: false,
         error: 'Invalid GitHub repository format. Expected owner/repo.',
@@ -153,7 +193,7 @@ async function bootstrap() {
     }
 
     try {
-      const ghRes = await fetch(`https://api.github.com/repos/${rawRepo}/releases?per_page=5`, {
+      const ghRes = await fetch(`https://api.github.com/repos/${rawRepo}/releases?per_page=8`, {
         headers: {
           'User-Agent': 'ForgeCode-Local-Updater',
           Accept: 'application/vnd.github+json',
@@ -166,6 +206,7 @@ async function bootstrap() {
           currentVersion: currentAppVersion,
           latestVersion: null,
           updateAvailable: false,
+          releaseUrl: fallbackReleaseUrl,
           repo: rawRepo,
           isDesktop: false,
           error: `GitHub Releases returned HTTP ${ghRes.status}`,
@@ -177,17 +218,19 @@ async function bootstrap() {
         tag_name?: string;
         name?: string;
         body?: string;
+        html_url?: string;
         published_at?: string;
         draft?: boolean;
         prerelease?: boolean;
         assets?: Array<{
           name?: string;
           browser_download_url?: string;
+          size?: number;
         }>;
       }>;
 
       const rel = Array.isArray(releases)
-        ? releases.find((r) => !r.draft && !r.prerelease)
+        ? releases.find((r) => !r.draft && !r.prerelease) || releases.find((r) => !r.draft)
         : undefined;
 
       if (!rel) {
@@ -195,6 +238,7 @@ async function bootstrap() {
           currentVersion: currentAppVersion,
           latestVersion: currentAppVersion,
           updateAvailable: false,
+          releaseUrl: fallbackReleaseUrl,
           repo: rawRepo,
           isDesktop: false,
         });
@@ -204,19 +248,25 @@ async function bootstrap() {
       const tagName = rel.tag_name || currentAppVersion;
       const latestVersion = tagName.replace(/^v/i, '');
       const assets = rel.assets || [];
-      const exeAsset =
-        assets.find((a) => (a.name || '').toLowerCase().endsWith('setup.exe')) ||
-        assets.find((a) => (a.name || '').toLowerCase().endsWith('.exe'));
+      const installerAsset = pickInstallerAsset(assets);
+      const releaseUrl =
+        rel.html_url && validateGitHubDownloadUrl(rel.html_url)
+          ? rel.html_url
+          : fallbackReleaseUrl;
 
       res.json({
         currentVersion: currentAppVersion,
         latestVersion,
-        updateAvailable: Boolean(exeAsset?.browser_download_url) && isSemverGreater(latestVersion, currentAppVersion),
+        updateAvailable:
+          Boolean(installerAsset?.browser_download_url) &&
+          isSemverGreater(latestVersion, currentAppVersion),
         releaseName: rel.name || tagName,
         releaseNotes: rel.body || '',
         publishedAt: rel.published_at || '',
-        downloadUrl: exeAsset?.browser_download_url,
-        assetName: exeAsset?.name,
+        downloadUrl: installerAsset?.browser_download_url,
+        releaseUrl,
+        assetName: installerAsset?.name,
+        assetSize: typeof installerAsset?.size === 'number' ? installerAsset.size : undefined,
         repo: rawRepo,
         isDesktop: false,
       });
@@ -225,10 +275,72 @@ async function bootstrap() {
         currentVersion: currentAppVersion,
         latestVersion: null,
         updateAvailable: false,
+        releaseUrl: fallbackReleaseUrl,
         repo: rawRepo,
         isDesktop: false,
         error: err instanceof Error ? err.message : 'Unable to reach GitHub Releases',
       });
+    }
+  });
+
+  app.get('/api/app/update-download', async (req, res) => {
+    const rawUrl = String(req.query.url || '');
+    const parsedUrl = validateGitHubDownloadUrl(rawUrl);
+    if (!parsedUrl) {
+      res.status(400).json({ error: 'Invalid or non-GitHub release download URL.' });
+      return;
+    }
+
+    try {
+      const upstream = await fetch(parsedUrl.toString(), {
+        headers: {
+          'User-Agent': 'ForgeCode-Local-Updater',
+          Accept: 'application/octet-stream',
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(120_000),
+      });
+
+      const finalUrl = validateGitHubDownloadUrl(upstream.url || parsedUrl.toString());
+      if (!finalUrl) {
+        res.status(400).json({ error: 'Blocked redirect outside GitHub Releases.' });
+        return;
+      }
+
+      if (!upstream.ok || !upstream.body) {
+        res.status(upstream.status || 502).json({
+          error: `Failed to download release asset (HTTP ${upstream.status}).`,
+        });
+        return;
+      }
+
+      const rawName = String(req.query.name || '').trim() ||
+        decodeURIComponent(parsedUrl.pathname.split('/').pop() || 'ForgeCode-Setup.exe');
+      const safeFilename = rawName.replace(/[^A-Za-z0-9._-]/g, '_') || 'ForgeCode-Setup.exe';
+
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+      const contentLength = upstream.headers.get('content-length');
+      if (contentLength) {
+        res.setHeader('Content-Length', contentLength);
+      }
+
+      const { Readable } = await import('node:stream');
+      const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(502).end('Stream error while downloading update.');
+        } else {
+          res.end();
+        }
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Unable to download release asset.',
+        });
+      }
     }
   });
 

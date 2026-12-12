@@ -1,16 +1,19 @@
 import { useMemo, useState } from 'react';
 import {
   Check,
+  Download,
   FolderOpen,
   MessageSquarePlus,
   PanelLeftClose,
   Pencil,
+  RefreshCw,
   Search,
   Settings,
   Trash2,
   X,
 } from 'lucide-react';
 import { isTauriDesktop, pickNativeWorkspaceFolder } from '../lib/api';
+import { getDirectInstallerHref, getSafeReleasePageUrl } from '../lib/updates';
 import type { AppUpdateInfo, ChatSessionSummary } from '../types/ide';
 
 interface RecentChatsSidebarProps {
@@ -22,6 +25,8 @@ interface RecentChatsSidebarProps {
   fileCount: number;
   updateInfo: AppUpdateInfo | null;
   appVersion: string;
+  isCheckingUpdates?: boolean;
+  onCheckUpdates?: () => void;
   onNewChat: () => void;
   onSelectSession: (id: string) => void;
   onRenameSession: (id: string, nextTitle: string) => void;
@@ -61,6 +66,8 @@ export function RecentChatsSidebar({
   fileCount,
   updateInfo,
   appVersion,
+  isCheckingUpdates = false,
+  onCheckUpdates,
   onNewChat,
   onSelectSession,
   onRenameSession,
@@ -336,9 +343,49 @@ export function RecentChatsSidebar({
           )}
         </div>
 
+        <div className="flex items-center justify-between gap-2 px-1 py-0.5 text-[11px] text-[var(--fc-muted)]">
+          {(() => {
+            const directHref = getDirectInstallerHref(updateInfo);
+            const releasePageUrl = getSafeReleasePageUrl(updateInfo);
+            return (
+              <>
+                <button
+                  type="button"
+                  onClick={() => (onCheckUpdates ? onCheckUpdates() : onOpenSettings('workspace'))}
+                  disabled={isCheckingUpdates}
+                  className="inline-flex items-center gap-1.5 hover:text-[var(--fc-text)] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  title="Check GitHub Releases for updates"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isCheckingUpdates ? 'animate-spin' : ''}`} />
+                  <span>{isCheckingUpdates ? 'Checking...' : 'Check Updates'}</span>
+                </button>
+
+                <a
+                  href={directHref || releasePageUrl}
+                  download={directHref ? updateInfo?.assetName || 'ForgeCode-Setup.exe' : undefined}
+                  target={!directHref || updateInfo?.isDesktop ? '_blank' : undefined}
+                  rel="noopener noreferrer"
+                  className={`inline-flex items-center gap-1 font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    updateInfo?.updateAvailable
+                      ? 'text-[var(--fc-text)] hover:underline'
+                      : 'text-[var(--fc-muted)] hover:text-[var(--fc-text)]'
+                  }`}
+                >
+                  <Download className="w-3 h-3" />
+                  <span>
+                    {updateInfo?.updateAvailable && updateInfo.latestVersion
+                      ? `Download v${updateInfo.latestVersion}`
+                      : 'Download App'}
+                  </span>
+                </a>
+              </>
+            );
+          })()}
+        </div>
+
         <button
           type="button"
-          onClick={() => onOpenSettings('models')}
+          onClick={() => onOpenSettings(updateInfo?.updateAvailable ? 'workspace' : 'models')}
           className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-canvas)] hover:bg-[var(--fc-elevated)] text-xs font-medium text-[var(--fc-text)] transition-colors"
         >
           <span className="inline-flex items-center gap-2 whitespace-nowrap">

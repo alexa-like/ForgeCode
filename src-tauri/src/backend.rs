@@ -2759,7 +2759,8 @@ fn check_app_update(raw_repo: &str) -> Value {
         }
     };
 
-    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
+    let fallback_release_url = format!("https://github.com/{repo}/releases");
+    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=8");
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(8))
         .build();
@@ -2776,6 +2777,7 @@ fn check_app_update(raw_repo: &str) -> Value {
                 "currentVersion": CURRENT_APP_VERSION,
                 "latestVersion": null,
                 "updateAvailable": false,
+                "releaseUrl": fallback_release_url,
                 "repo": repo,
                 "isDesktop": true,
                 "error": format!("Unable to reach GitHub Releases: {e}")
@@ -2790,6 +2792,7 @@ fn check_app_update(raw_repo: &str) -> Value {
                 "currentVersion": CURRENT_APP_VERSION,
                 "latestVersion": null,
                 "updateAvailable": false,
+                "releaseUrl": fallback_release_url,
                 "repo": repo,
                 "isDesktop": true,
                 "error": "Invalid JSON returned from GitHub Releases."
@@ -2802,23 +2805,31 @@ fn check_app_update(raw_repo: &str) -> Value {
             "currentVersion": CURRENT_APP_VERSION,
             "latestVersion": null,
             "updateAvailable": false,
+            "releaseUrl": fallback_release_url,
             "repo": repo,
             "isDesktop": true,
             "error": "No releases found on GitHub."
         });
     };
 
-    let chosen = arr.iter().find(|r| {
-        let draft = r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
-        let pre = r.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false);
-        !draft && !pre
-    });
+    let chosen = arr
+        .iter()
+        .find(|r| {
+            let draft = r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
+            let pre = r.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false);
+            !draft && !pre
+        })
+        .or_else(|| {
+            arr.iter()
+                .find(|r| !r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false))
+        });
 
     let Some(rel) = chosen else {
         return json!({
             "currentVersion": CURRENT_APP_VERSION,
             "latestVersion": CURRENT_APP_VERSION,
             "updateAvailable": false,
+            "releaseUrl": fallback_release_url,
             "repo": repo,
             "isDesktop": true
         });
@@ -2844,27 +2855,34 @@ fn check_app_update(raw_repo: &str) -> Value {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let release_url = rel
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .filter(|u| validate_github_download_url(u).is_ok())
+        .unwrap_or(&fallback_release_url)
+        .to_string();
 
     let assets = rel
         .get("assets")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let exe_asset = assets
-        .iter()
-        .find(|a| {
-            let n = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-            n.ends_with("setup.exe") || n.ends_with("-setup.exe")
+    let find_ext = |ext: &str| {
+        assets.iter().find(|a| {
+            a.get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase()
+                .ends_with(ext)
         })
-        .or_else(|| {
-            assets.iter().find(|a| {
-                a.get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .ends_with(".exe")
-            })
-        });
+    };
+    let exe_asset = find_ext("-setup.exe")
+        .or_else(|| find_ext("setup.exe"))
+        .or_else(|| find_ext(".exe"))
+        .or_else(|| find_ext(".msi"))
+        .or_else(|| find_ext(".dmg"))
+        .or_else(|| find_ext(".appimage"))
+        .or_else(|| find_ext(".zip"));
 
     let download_url = exe_asset
         .and_then(|a| a.get("browser_download_url"))
@@ -2874,6 +2892,9 @@ fn check_app_update(raw_repo: &str) -> Value {
         .and_then(|a| a.get("name"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let asset_size = exe_asset
+        .and_then(|a| a.get("size"))
+        .and_then(|v| v.as_u64());
     let asset_updated = exe_asset
         .and_then(|a| a.get("updated_at"))
         .and_then(|v| v.as_str())
@@ -2904,7 +2925,9 @@ fn check_app_update(raw_repo: &str) -> Value {
         "releaseNotes": release_notes,
         "publishedAt": published_at,
         "downloadUrl": download_url,
+        "releaseUrl": release_url,
         "assetName": asset_name,
+        "assetSize": asset_size,
         "repo": repo,
         "isDesktop": true
     })

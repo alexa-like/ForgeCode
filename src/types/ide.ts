@@ -107,7 +107,9 @@ export interface AppUpdateInfo {
   releaseNotes?: string;
   publishedAt?: string;
   downloadUrl?: string;
+  releaseUrl?: string;
   assetName?: string;
+  assetSize?: number;
   repo: string;
   isDesktop: boolean;
   error?: string;

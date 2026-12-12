@@ -3,6 +3,7 @@ import {
   Cpu,
   Database,
   Download,
+  ExternalLink,
   FolderOpen,
   Palette,
   Plus,
@@ -14,6 +15,11 @@ import {
   Zap,
 } from 'lucide-react';
 import { apiFetch, isTauriDesktop, pickNativeWorkspaceFolder } from '../lib/api';
+import {
+  formatAssetSize,
+  getDirectInstallerHref,
+  getSafeReleasePageUrl,
+} from '../lib/updates';
 import type {
   AppUpdateInfo,
   OllamaSamplingConfig,
@@ -826,46 +832,100 @@ export function SettingsModal({
                 </section>
 
                 <section className="pt-5 border-t border-[var(--fc-border)] space-y-3">
-                  <div className="flex items-center justify-between gap-4">
-                    <div>
-                      <h4 className="text-xs font-semibold text-[var(--fc-text)]">
-                        Desktop Application Updates
-                      </h4>
-                      <p className="text-xs font-mono tabular-nums text-[var(--fc-muted)]">
-                        Installed v{updateInfo?.currentVersion || '0.1.0'}
-                        {updateInfo?.latestVersion ? ` · Latest v${updateInfo.latestVersion}` : ''}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={onCheckUpdates}
-                        disabled={isCheckingUpdates}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--fc-border)] text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] disabled:opacity-50 whitespace-nowrap"
-                      >
-                        <RefreshCw
-                          className={`w-3.5 h-3.5 ${isCheckingUpdates ? 'animate-spin' : ''}`}
-                        />
-                        {isCheckingUpdates ? 'Checking...' : 'Check Updates'}
-                      </button>
-                      {updateInfo?.updateAvailable && updateInfo.isDesktop && (
-                        <button
-                          type="button"
-                          onClick={onInstallAppUpdate}
-                          disabled={isInstallingUpdate}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] whitespace-nowrap"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          {isInstallingUpdate ? 'Installing...' : 'Update & Restart'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {updateInfo?.releaseNotes && (
-                    <div className="max-h-32 overflow-y-auto p-3 rounded-lg bg-[var(--fc-canvas)] border border-[var(--fc-border)] text-xs text-[var(--fc-muted)] whitespace-pre-wrap">
-                      {updateInfo.releaseNotes}
-                    </div>
-                  )}
+                  {(() => {
+                    const directInstallerHref = getDirectInstallerHref(updateInfo);
+                    const releasePageUrl = getSafeReleasePageUrl(updateInfo);
+                    const assetSizeLabel = formatAssetSize(updateInfo?.assetSize);
+                    return (
+                      <>
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="min-w-0 space-y-0.5">
+                            <h4 className="text-xs font-semibold text-[var(--fc-text)]">
+                              Application Updates &amp; Downloads
+                            </h4>
+                            <p className="text-xs font-mono tabular-nums text-[var(--fc-muted)]">
+                              Installed v{updateInfo?.currentVersion || '0.1.0'}
+                              {updateInfo?.latestVersion
+                                ? ` · Latest v${updateInfo.latestVersion}`
+                                : ''}
+                              {updateInfo?.assetName ? ` · ${updateInfo.assetName}` : ''}
+                              {assetSizeLabel ? ` (${assetSizeLabel})` : ''}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={onCheckUpdates}
+                              disabled={isCheckingUpdates}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--fc-border)] text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] disabled:opacity-50 whitespace-nowrap shrink-0"
+                            >
+                              <RefreshCw
+                                className={`w-3.5 h-3.5 ${isCheckingUpdates ? 'animate-spin' : ''}`}
+                              />
+                              <span>{isCheckingUpdates ? 'Checking...' : 'Check Updates'}</span>
+                            </button>
+
+                            {updateInfo?.updateAvailable && updateInfo.isDesktop && (
+                              <button
+                                type="button"
+                                onClick={onInstallAppUpdate}
+                                disabled={isInstallingUpdate}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] disabled:opacity-50 whitespace-nowrap shrink-0"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>
+                                  {isInstallingUpdate ? 'Installing...' : 'Update & Restart'}
+                                </span>
+                              </button>
+                            )}
+
+                            {directInstallerHref && (
+                              <a
+                                href={directInstallerHref}
+                                download={updateInfo?.assetName || 'ForgeCode-Setup.exe'}
+                                rel="noopener noreferrer"
+                                target={updateInfo?.isDesktop ? '_blank' : undefined}
+                                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                                  updateInfo?.updateAvailable && !updateInfo.isDesktop
+                                    ? 'bg-[var(--fc-accent)] text-[var(--fc-accent-fg)]'
+                                    : 'border border-[var(--fc-border)] text-[var(--fc-text)] hover:bg-[var(--fc-elevated)]'
+                                }`}
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>
+                                  {updateInfo?.updateAvailable && updateInfo.latestVersion
+                                    ? `Download v${updateInfo.latestVersion}`
+                                    : 'Download Installer'}
+                                </span>
+                              </a>
+                            )}
+
+                            <a
+                              href={releasePageUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] transition-colors whitespace-nowrap shrink-0"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>GitHub Releases</span>
+                            </a>
+                          </div>
+                        </div>
+
+                        {updateInfo?.error && (
+                          <div className="p-2.5 rounded-lg bg-[var(--fc-canvas)] border border-[var(--fc-border)] text-xs text-[var(--fc-muted)]">
+                            {updateInfo.error}
+                          </div>
+                        )}
+
+                        {updateInfo?.releaseNotes && (
+                          <div className="max-h-32 overflow-y-auto p-3 rounded-lg bg-[var(--fc-canvas)] border border-[var(--fc-border)] text-xs text-[var(--fc-muted)] whitespace-pre-wrap">
+                            {updateInfo.releaseNotes}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </section>
               </>
             )}
