@@ -13,8 +13,6 @@ interface LivePreviewPaneProps {
   hasHtmlPreview: boolean;
   previewEntry: string | null;
   previewRevision: number;
-  externalUrl?: string | null;
-  onClearExternalUrl?: () => void;
   onRefresh: () => void;
 }
 
@@ -22,8 +20,6 @@ export function LivePreviewPane({
   hasHtmlPreview,
   previewEntry,
   previewRevision,
-  externalUrl,
-  onClearExternalUrl,
   onRefresh,
 }: LivePreviewPaneProps) {
   const [viewport, setViewport] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
@@ -55,12 +51,7 @@ export function LivePreviewPane({
     return () => window.removeEventListener('message', handler);
   }, []);
 
-  const safeExternalUrl =
-    externalUrl && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(externalUrl)
-      ? externalUrl
-      : null;
-
-  if (!safeExternalUrl && (!hasHtmlPreview || !previewEntry)) {
+  if (!hasHtmlPreview || !previewEntry) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-[var(--fc-canvas)]">
         <Eye className="w-8 h-8 text-[var(--fc-muted)] mb-3" />
@@ -68,7 +59,7 @@ export function LivePreviewPane({
           No HTML entry detected in this workspace
         </h2>
         <p className="text-xs text-[var(--fc-muted)] max-w-md">
-          Add an <span className="font-mono text-[var(--fc-text)]">index.html</span> file at the project root (or in <span className="font-mono text-[var(--fc-text)]">public/</span> or <span className="font-mono text-[var(--fc-text)]">dist/</span>), or start a background dev server in PC Terminal.
+          Add an <span className="font-mono text-[var(--fc-text)]">index.html</span> file at the project root (or in <span className="font-mono text-[var(--fc-text)]">public/</span> or <span className="font-mono text-[var(--fc-text)]">dist/</span>) to preview your local web build inside the integrated viewport.
         </p>
       </div>
     );
@@ -76,25 +67,15 @@ export function LivePreviewPane({
 
   const frameWidth =
     viewport === 'desktop' ? '100%' : viewport === 'tablet' ? '768px' : '390px';
-  const previewSrc =
-    safeExternalUrl || `${apiBase}/api/preview/raw/${previewEntry}?rev=${previewRevision}`;
+  const previewSrc = `${apiBase}/api/preview/raw/${previewEntry}?rev=${previewRevision}`;
 
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-[var(--fc-canvas)]">
       <div className="flex items-center justify-between gap-4 px-4 py-2 border-b border-[var(--fc-border)] bg-[var(--fc-surface)]">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="text-xs font-mono text-[var(--fc-muted)] truncate">
-            {safeExternalUrl ? `Dev Server · ${safeExternalUrl}` : `Local Preview · ${previewEntry}`}
+        <div className="flex items-center gap-3">
+          <span className="text-xs font-mono text-[var(--fc-muted)]">
+            Local Preview · {previewEntry}
           </span>
-          {safeExternalUrl && hasHtmlPreview && onClearExternalUrl && (
-            <button
-              type="button"
-              onClick={onClearExternalUrl}
-              className="text-[11px] text-[var(--fc-accent)] hover:underline whitespace-nowrap"
-            >
-              Use Static Entry
-            </button>
-          )}
         </div>
 
         <div className="flex items-center gap-2">

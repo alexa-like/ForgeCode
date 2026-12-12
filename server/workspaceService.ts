@@ -1,7 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import type { FileNode, WorkspaceInfo, WorkspaceSearchHit } from '../src/types/ide.ts';
+import type { FileNode, WorkspaceInfo } from '../src/types/ide.js';
 
 let currentWorkspaceRoot: string | null = null;
 
@@ -46,7 +46,7 @@ export function setWorkspaceRoot(requestedPath: string): WorkspaceInfo {
   if (!stat.isDirectory()) {
     throw new Error(`Path is not a directory: ${resolved}`);
   }
-  currentWorkspaceRoot = fs.realpathSync(resolved);
+  currentWorkspaceRoot = resolved;
   return getWorkspaceInfo();
 }
 
@@ -61,7 +61,7 @@ export function initWorkspaceProject(
       .replace(/^-+|-+$/g, '') || 'my-project';
   const baseDir =
     parentDir && fs.existsSync(parentDir)
-      ? path.resolve(parentDir)
+      ? parentDir
       : path.join(os.homedir(), 'ForgeProjects');
 
   const targetDir = path.join(baseDir, cleanName);
@@ -71,53 +71,26 @@ export function initWorkspaceProject(
 }
 
 export function createFolderSafe(relativePath: string): string {
+  if (!currentWorkspaceRoot) {
+    initWorkspaceProject('my-project');
+  }
   const root = requireWorkspaceRoot();
   const target = resolveConfinedPath(relativePath, root);
   fs.mkdirSync(target, { recursive: true });
   return path.relative(root, target).split(path.sep).join('/');
 }
 
-function assertRealPathInsideRoot(candidatePath: string, realRoot: string): void {
-  // Walk up until we find an existing path to resolve symlinks safely
-  let probe = candidatePath;
-  while (!fs.existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) {
-      break;
-    }
-    probe = parent;
-  }
-
-  if (fs.existsSync(probe)) {
-    const realExisting = fs.realpathSync(probe);
-    if (
-      realExisting !== realRoot &&
-      !realExisting.startsWith(realRoot + path.sep)
-    ) {
-      throw new Error('Access denied: symlink target escapes workspace root.');
-    }
-  }
-}
-
 export function resolveConfinedPath(relativePath: string, root?: string | null): string {
-  const activeRoot = root ?? requireWorkspaceRoot();
-  const resolvedRoot = fs.existsSync(activeRoot)
-    ? fs.realpathSync(path.resolve(activeRoot))
-    : path.resolve(activeRoot);
-
-  const trimmed = relativePath.trim();
-  const resolvedTarget = path.isAbsolute(trimmed)
-    ? path.resolve(trimmed)
-    : path.resolve(resolvedRoot, trimmed.replace(/^[/\\]+/, ''));
-
+  const activeRoot = root ?? (currentWorkspaceRoot || initWorkspaceProject('my-project').info.rootPath);
+  const cleanRel = relativePath.replace(/^[/\\]+/, '');
+  const resolvedRoot = path.resolve(activeRoot);
+  const resolvedTarget = path.resolve(resolvedRoot, cleanRel);
   if (
     resolvedTarget !== resolvedRoot &&
     !resolvedTarget.startsWith(resolvedRoot + path.sep)
   ) {
     throw new Error('Access denied: path escapes workspace root.');
   }
-
-  assertRealPathInsideRoot(resolvedTarget, resolvedRoot);
   return resolvedTarget;
 }
 
@@ -128,13 +101,7 @@ export function isTextCodeFile(filePath: string): boolean {
 }
 
 function walkDirectory(dirPath: string, rootPath: string, stats: { fileCount: number }): FileNode[] {
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dirPath, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-
+  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
   const nodes: FileNode[] = [];
 
   for (const entry of entries) {
@@ -144,49 +111,29 @@ function walkDirectory(dirPath: string, rootPath: string, stats: { fileCount: nu
     const fullPath = path.join(dirPath, entry.name);
     const relPath = path.relative(rootPath, fullPath).split(path.sep).join('/');
 
-    // Skip symlinks that escape the workspace root
-    if (entry.isSymbolicLink()) {
-      try {
-        const real = fs.realpathSync(fullPath);
-        if (real !== rootPath && !real.startsWith(rootPath + path.sep)) {
-          continue;
-        }
-      } catch {
-        continue;
+    if (entry.isDirectory()) {
+      const children = walkDirectory(fullPath, rootPath, stats);
+      nodes.push({
+        name: entry.name,
+        path: relPath,
+        type: 'directory',
+        children,
+      });
+    } else if (entry.isFile()) {
+      stats.fileCount += 1;
+      const fileStat = fs.statSync(fullPath);
+      let lines: number | undefined;
+      if (isTextCodeFile(entry.name) && fileStat.size < 512 * 1024) {
+        const content = fs.readFileSync(fullPath, 'utf-8');
+        lines = content.split(/\r?\n/).length;
       }
-    }
-
-    try {
-      const stat = fs.statSync(fullPath);
-      if (stat.isDirectory()) {
-        const children = walkDirectory(fullPath, rootPath, stats);
-        nodes.push({
-          name: entry.name,
-          path: relPath,
-          type: 'directory',
-          children,
-        });
-      } else if (stat.isFile()) {
-        stats.fileCount += 1;
-        let lines: number | undefined;
-        if (isTextCodeFile(entry.name) && stat.size < 512 * 1024) {
-          try {
-            const content = fs.readFileSync(fullPath, 'utf-8');
-            lines = content.split(/\r?\n/).length;
-          } catch {
-            // Skip line counting for unreadable files
-          }
-        }
-        nodes.push({
-          name: entry.name,
-          path: relPath,
-          type: 'file',
-          size: stat.size,
-          lines,
-        });
-      }
-    } catch {
-      // Skip broken symlinks or permission-restricted entries
+      nodes.push({
+        name: entry.name,
+        path: relPath,
+        type: 'file',
+        size: fileStat.size,
+        lines,
+      });
     }
   }
 
@@ -225,18 +172,12 @@ export function getWorkspaceInfo(): WorkspaceInfo {
   const candidates = ['index.html', 'public/index.html', 'dist/index.html'];
   let previewEntry: string | null = null;
   for (const candidate of candidates) {
-    try {
-      const full = resolveConfinedPath(candidate, currentWorkspaceRoot);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-        previewEntry = candidate;
-        break;
-      }
-    } catch {
-      // Skip invalid candidate
+    const full = resolveConfinedPath(candidate, currentWorkspaceRoot);
+    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+      previewEntry = candidate;
+      break;
     }
   }
-
-  const rulesInfo = detectProjectRulesFile(currentWorkspaceRoot);
 
   return {
     rootPath: currentWorkspaceRoot,
@@ -245,8 +186,6 @@ export function getWorkspaceInfo(): WorkspaceInfo {
     fileCount,
     hasHtmlPreview: previewEntry !== null,
     previewEntry,
-    hasProjectRules: Boolean(rulesInfo),
-    projectRulesFile: rulesInfo,
   };
 }
 
@@ -281,191 +220,26 @@ export function deleteFileSafe(relativePath: string): void {
   fs.rmSync(target, { recursive: true, force: true });
 }
 
-export function listAllCodeFilePaths(dirPath?: string, rootOverride?: string): string[] {
-  const activeRoot = rootOverride ?? currentWorkspaceRoot;
-  const baseRoot = dirPath ?? activeRoot;
-  if (!baseRoot || !activeRoot || !fs.existsSync(baseRoot)) {
+export function listAllCodeFilePaths(dirPath?: string): string[] {
+  const baseRoot = dirPath ?? currentWorkspaceRoot;
+  if (!baseRoot || !fs.existsSync(baseRoot)) {
     return [];
   }
-
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(baseRoot, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-
   const results: string[] = [];
+  const entries = fs.readdirSync(baseRoot, { withFileTypes: true });
   for (const entry of entries) {
     if (IGNORED_DIRS.has(entry.name)) {
       continue;
     }
     const full = path.join(baseRoot, entry.name);
-    if (entry.isSymbolicLink()) {
-      try {
-        const real = fs.realpathSync(full);
-        if (real !== activeRoot && !real.startsWith(activeRoot + path.sep)) {
-          continue;
-        }
-      } catch {
-        continue;
-      }
-    }
-    try {
+    if (entry.isDirectory()) {
+      results.push(...listAllCodeFilePaths(full));
+    } else if (entry.isFile() && isTextCodeFile(entry.name) && currentWorkspaceRoot) {
       const stat = fs.statSync(full);
-      if (stat.isDirectory()) {
-        results.push(...listAllCodeFilePaths(full, activeRoot));
-      } else if (stat.isFile() && isTextCodeFile(entry.name) && stat.size <= 256 * 1024) {
-        results.push(path.relative(activeRoot, full).split(path.sep).join('/'));
+      if (stat.size <= 256 * 1024) {
+        results.push(path.relative(currentWorkspaceRoot, full).split(path.sep).join('/'));
       }
-    } catch {
-      // Skip unreadable entries
     }
   }
   return results;
 }
-
-const PROJECT_RULES_CANDIDATES = ['FORGECODE.md', 'CLAUDE.md', '.forgecode/rules.md'];
-
-export function detectProjectRulesFile(rootOverride?: string | null): string | null {
-  const root = rootOverride ?? currentWorkspaceRoot;
-  if (!root || !fs.existsSync(root)) return null;
-  for (const rel of PROJECT_RULES_CANDIDATES) {
-    try {
-      const full = resolveConfinedPath(rel, root);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-        return rel;
-      }
-    } catch {
-      // ignore
-    }
-  }
-  return null;
-}
-
-export function readProjectRules(rootOverride?: string | null): { file: string; content: string } | null {
-  const root = rootOverride ?? currentWorkspaceRoot;
-  if (!root || !fs.existsSync(root)) return null;
-  const parts: string[] = [];
-  let primaryFile = '';
-  for (const rel of PROJECT_RULES_CANDIDATES) {
-    try {
-      const full = resolveConfinedPath(rel, root);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-        const text = fs.readFileSync(full, 'utf-8').trim();
-        if (text) {
-          if (!primaryFile) primaryFile = rel;
-          parts.push(`### ${rel}\n${text.slice(0, 4000)}`);
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-  if (parts.length === 0) return null;
-  return {
-    file: primaryFile,
-    content: parts.join('\n\n').slice(0, 6000),
-  };
-}
-
-export function searchWorkspaceFiles(
-  query: string,
-  options: { caseSensitive?: boolean; useRegex?: boolean; maxHits?: number } = {},
-): WorkspaceSearchHit[] {
-  const root = requireWorkspaceRoot();
-  const trimmed = query;
-  if (!trimmed) return [];
-
-  const maxHits = Math.min(300, Math.max(1, options.maxHits ?? 150));
-  const flags = options.caseSensitive ? 'g' : 'gi';
-  let regex: RegExp;
-  if (options.useRegex) {
-    regex = new RegExp(trimmed, flags);
-  } else {
-    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    regex = new RegExp(escaped, flags);
-  }
-
-  const files = listAllCodeFilePaths(root, root);
-  const hits: WorkspaceSearchHit[] = [];
-
-  for (const relPath of files) {
-    try {
-      const { content } = readFileSafe(relPath);
-      const lines = content.split(/\r?\n/);
-      for (let i = 0; i < lines.length; i += 1) {
-        const lineText = lines[i];
-        regex.lastIndex = 0;
-        const m = regex.exec(lineText);
-        if (m) {
-          hits.push({
-            filePath: relPath,
-            line: i + 1,
-            column: m.index + 1,
-            lineText: lineText.trim().slice(0, 240),
-          });
-          if (hits.length >= maxHits) {
-            return hits;
-          }
-        }
-      }
-    } catch {
-      // Skip unreadable file
-    }
-  }
-
-  return hits;
-}
-
-export function replaceInWorkspace(
-  query: string,
-  replacement: string,
-  options: { caseSensitive?: boolean; useRegex?: boolean; filePaths?: string[] } = {},
-): { filesModified: number; totalReplacements: number; updatedFiles: Array<{ path: string; content: string }> } {
-  const root = requireWorkspaceRoot();
-  if (!query) {
-    throw new Error('Search query cannot be empty.');
-  }
-
-  const flags = options.caseSensitive ? 'g' : 'gi';
-  const regex = options.useRegex
-    ? new RegExp(query, flags)
-    : new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
-
-  const targets =
-    Array.isArray(options.filePaths) && options.filePaths.length > 0
-      ? options.filePaths
-      : listAllCodeFilePaths(root, root);
-
-  let filesModified = 0;
-  let totalReplacements = 0;
-  const updatedFiles: Array<{ path: string; content: string }> = [];
-
-  for (const relPath of targets) {
-    try {
-      const full = resolveConfinedPath(relPath, root);
-      if (!fs.existsSync(full) || !fs.statSync(full).isFile()) continue;
-      const original = fs.readFileSync(full, 'utf-8');
-      let count = 0;
-      const next = original.replace(regex, () => {
-        count += 1;
-        return replacement;
-      });
-      if (count > 0 && next !== original) {
-        fs.writeFileSync(full, next, 'utf-8');
-        filesModified += 1;
-        totalReplacements += count;
-        updatedFiles.push({
-          path: path.relative(root, full).split(path.sep).join('/'),
-          content: next,
-        });
-      }
-    } catch {
-      // Skip invalid or non-confined path
-    }
-  }
-
-  return { filesModified, totalReplacements, updatedFiles };
-}
-

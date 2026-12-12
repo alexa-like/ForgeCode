@@ -35,7 +35,7 @@ jobs:
 
       - name: Install Dependencies & Build Web Assets
         run: |
-          npm ci --legacy-peer-deps
+          npm install --legacy-peer-deps
           npm run build
 
       - name: Build Tauri v2 Windows .exe

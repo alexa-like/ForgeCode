@@ -7,7 +7,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -151,13 +151,6 @@ fn default_fallback_dir() -> PathBuf {
 struct SseStreamReader {
     receiver: mpsc::Receiver<Vec<u8>>,
     current_buffer: io::Cursor<Vec<u8>>,
-    cancelled: Arc<AtomicBool>,
-}
-
-impl Drop for SseStreamReader {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-    }
 }
 
 impl Read for SseStreamReader {
@@ -194,9 +187,8 @@ fn is_text_code_file(name: &str) -> bool {
 }
 
 fn resolve_confined_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
-    let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let trimmed = rel.trim().trim_start_matches('/').trim_start_matches('\\');
-    let mut candidate = real_root.clone();
+    let mut candidate = root.to_path_buf();
     for comp in Path::new(trimmed).components() {
         match comp {
             Component::Normal(part) => candidate.push(part),
@@ -206,42 +198,11 @@ fn resolve_confined_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
             }
         }
     }
-
-    // Walk up to nearest existing ancestor to resolve symlinks safely
-    let mut probe = candidate.clone();
-    while !probe.exists() {
-        match probe.parent() {
-            Some(parent) if parent != probe => probe = parent.to_path_buf(),
-            _ => break,
-        }
-    }
-    if probe.exists() {
-        let real_probe = fs::canonicalize(&probe)
-            .map_err(|_| "Access denied: unable to verify path.".to_string())?;
-        if !real_probe.starts_with(&real_root) {
-            return Err("Access denied: symlink target escapes workspace root.".to_string());
-        }
-    }
-
     Ok(candidate)
-}
-
-fn is_symlink_escaping_root(path: &Path, real_root: &Path) -> bool {
-    let is_link = fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
-    if !is_link {
-        return false;
-    }
-    match fs::canonicalize(path) {
-        Ok(target) => !target.starts_with(real_root),
-        Err(_) => true,
-    }
 }
 
 fn walk_dir(dir: &Path, root: &Path, count: &mut usize) -> Vec<FileNode> {
     let mut nodes = Vec::new();
-    let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let Ok(entries) = fs::read_dir(dir) else {
         return nodes;
     };
@@ -249,16 +210,13 @@ fn walk_dir(dir: &Path, root: &Path, count: &mut usize) -> Vec<FileNode> {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let path = entry.path();
-        if is_symlink_escaping_root(&path, &real_root) {
-            continue;
-        }
         if path.is_dir() {
             if is_ignored_dir(&name) {
                 continue;
             }
-            let children = walk_dir(&path, &real_root, count);
+            let children = walk_dir(&path, root, count);
             let rel = path
-                .strip_prefix(&real_root)
+                .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
@@ -273,7 +231,7 @@ fn walk_dir(dir: &Path, root: &Path, count: &mut usize) -> Vec<FileNode> {
         } else if path.is_file() {
             *count += 1;
             let rel = path
-                .strip_prefix(&real_root)
+                .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
@@ -303,25 +261,21 @@ fn walk_dir(dir: &Path, root: &Path, count: &mut usize) -> Vec<FileNode> {
 }
 
 fn list_code_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
-    let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let path = entry.path();
-        if is_symlink_escaping_root(&path, &real_root) {
-            continue;
-        }
         if path.is_dir() {
             if !is_ignored_dir(&name) {
-                list_code_files(&path, &real_root, out);
+                list_code_files(&path, root, out);
             }
         } else if path.is_file() && is_text_code_file(&name) {
             let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
             if size <= 256 * 1024 {
                 let rel = path
-                    .strip_prefix(&real_root)
+                    .strip_prefix(root)
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
@@ -547,34 +501,20 @@ fn index_workspace_vectors(
     }
 
     let mut using_ollama = false;
-    let mut expected_dim: usize = 384;
-    let mut ollama_vecs: Vec<Vec<f32>> = Vec::with_capacity(raw_chunks.len());
-
     if let Some(first) = raw_chunks.first() {
-        if let Some(first_vec) = fetch_ollama_embedding(&first.4, ollama_url, embedding_model) {
-            if !first_vec.is_empty() {
-                using_ollama = true;
-                expected_dim = first_vec.len();
-                ollama_vecs.push(first_vec);
-                for chunk in raw_chunks.iter().skip(1) {
-                    match fetch_ollama_embedding(&chunk.4, ollama_url, embedding_model) {
-                        Some(v) if v.len() == expected_dim => ollama_vecs.push(v),
-                        _ => {
-                            // Avoid mixing dimensions across records; fall back cleanly to local lexical vectors
-                            using_ollama = false;
-                            ollama_vecs.clear();
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        using_ollama = fetch_ollama_embedding(&first.4, ollama_url, embedding_model).is_some();
     }
 
-    let mut records = Vec::with_capacity(raw_chunks.len());
-    for (idx, (id, file_path, start_line, end_line, content)) in raw_chunks.into_iter().enumerate() {
+    let mut records = Vec::new();
+    for (id, file_path, start_line, end_line, content) in raw_chunks {
         let vec = if using_ollama {
-            ollama_vecs[idx].clone()
+            match fetch_ollama_embedding(&content, ollama_url, embedding_model) {
+                Some(v) => v,
+                None => {
+                    using_ollama = false;
+                    compute_local_vector(&content)
+                }
+            }
         } else {
             compute_local_vector(&content)
         };
@@ -630,10 +570,8 @@ fn query_vectors(
     };
 
     let q_vec = if store.stats.embedding_mode == "ollama" {
-        match fetch_ollama_embedding(query, ollama_url, embedding_model) {
-            Some(v) => v,
-            None => return (Vec::new(), store.stats),
-        }
+        fetch_ollama_embedding(query, ollama_url, embedding_model)
+            .unwrap_or_else(|| compute_local_vector(query))
     } else {
         compute_local_vector(query)
     };
@@ -667,14 +605,9 @@ struct TerminalExecResult {
     duration_ms: u64,
 }
 
-fn spawn_streaming_reader<R: Read + Send + 'static>(
-    mut reader: R,
-    kind: &'static str,
-    tx: Option<mpsc::Sender<Vec<u8>>>,
-    cancelled: Option<Arc<AtomicBool>>,
-) -> thread::JoinHandle<String> {
+fn spawn_capped_reader<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<String> {
     thread::spawn(move || {
-        const MAX_BYTES: usize = 128 * 1024;
+        const MAX_BYTES: usize = 64 * 1024;
         let mut collected = Vec::new();
         let mut chunk = [0_u8; 4096];
         loop {
@@ -686,12 +619,6 @@ fn spawn_streaming_reader<R: Read + Send + 'static>(
                         let take = n.min(remaining);
                         collected.extend_from_slice(&chunk[..take]);
                     }
-                    if let (Some(tx_ref), Some(cancel_ref)) = (&tx, &cancelled) {
-                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
-                        if !send_sse(tx_ref, cancel_ref, json!({ "type": kind, "chunk": text })) {
-                            break;
-                        }
-                    }
                 }
             }
         }
@@ -699,21 +626,8 @@ fn spawn_streaming_reader<R: Read + Send + 'static>(
     })
 }
 
-fn run_terminal_command_impl(
-    root: &Path,
-    command: &str,
-    timeout_secs: u64,
-    tx: Option<&mpsc::Sender<Vec<u8>>>,
-    cancelled: Option<&Arc<AtomicBool>>,
-) -> TerminalExecResult {
+fn run_terminal_command(root: &Path, command: &str, timeout_secs: u64) -> TerminalExecResult {
     let started = Instant::now();
-    if let (Some(tx_ref), Some(cancel_ref)) = (tx, cancelled) {
-        send_sse(
-            tx_ref,
-            cancel_ref,
-            json!({ "type": "start", "cwd": root.to_string_lossy() }),
-        );
-    }
 
     #[cfg(target_os = "windows")]
     let mut cmd = {
@@ -737,50 +651,23 @@ fn run_terminal_command_impl(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let err_msg = format!("Failed to spawn shell: {e}");
-            let duration_ms = started.elapsed().as_millis() as u64;
-            if let (Some(tx_ref), Some(cancel_ref)) = (tx, cancelled) {
-                send_sse(tx_ref, cancel_ref, json!({ "type": "error", "message": err_msg }));
-                send_sse(
-                    tx_ref,
-                    cancel_ref,
-                    json!({ "type": "exit", "exitCode": 1, "durationMs": duration_ms }),
-                );
-            }
             return TerminalExecResult {
                 stdout: String::new(),
-                stderr: err_msg,
+                stderr: format!("Failed to spawn shell: {e}"),
                 exit_code: Some(1),
-                duration_ms,
+                duration_ms: started.elapsed().as_millis() as u64,
             };
         }
     };
 
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|r| spawn_streaming_reader(r, "stdout", tx.cloned(), cancelled.cloned()));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|r| spawn_streaming_reader(r, "stderr", tx.cloned(), cancelled.cloned()));
+    let stdout_handle = child.stdout.take().map(spawn_capped_reader);
+    let stderr_handle = child.stderr.take().map(spawn_capped_reader);
 
     let timeout = Duration::from_secs(timeout_secs.max(1));
     let mut timed_out = false;
-    let mut was_cancelled = false;
     let mut exit_code: Option<i32> = None;
 
     loop {
-        if cancelled
-            .map(|c| c.load(Ordering::Relaxed))
-            .unwrap_or(false)
-        {
-            was_cancelled = true;
-            let _ = child.kill();
-            let _ = child.wait();
-            exit_code = Some(130);
-            break;
-        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 exit_code = status.code();
@@ -810,48 +697,18 @@ fn run_terminal_command_impl(
         .unwrap_or_default();
 
     if timed_out {
-        let note = format!("\nCommand timed out after {timeout_secs}s.");
-        if let (Some(tx_ref), Some(cancel_ref)) = (tx, cancelled) {
-            send_sse(tx_ref, cancel_ref, json!({ "type": "stderr", "chunk": note }));
+        if !stderr.is_empty() {
+            stderr.push('\n');
         }
-        stderr.push_str(&note);
-    } else if was_cancelled {
-        let note = "\n[Process stopped by user]";
-        if let (Some(tx_ref), Some(cancel_ref)) = (tx, cancelled) {
-            send_sse(tx_ref, cancel_ref, json!({ "type": "stderr", "chunk": note }));
-        }
-        stderr.push_str(note);
-    }
-
-    let duration_ms = started.elapsed().as_millis() as u64;
-    if let (Some(tx_ref), Some(cancel_ref)) = (tx, cancelled) {
-        send_sse(
-            tx_ref,
-            cancel_ref,
-            json!({ "type": "exit", "exitCode": exit_code, "durationMs": duration_ms }),
-        );
+        stderr.push_str(&format!("Command timed out after {timeout_secs}s."));
     }
 
     TerminalExecResult {
         stdout,
         stderr,
         exit_code,
-        duration_ms,
+        duration_ms: started.elapsed().as_millis() as u64,
     }
-}
-
-fn run_terminal_command(root: &Path, command: &str, timeout_secs: u64) -> TerminalExecResult {
-    run_terminal_command_impl(root, command, timeout_secs, None, None)
-}
-
-fn stream_terminal_command(
-    root: &Path,
-    command: &str,
-    timeout_secs: u64,
-    tx: &mpsc::Sender<Vec<u8>>,
-    cancelled: &Arc<AtomicBool>,
-) -> TerminalExecResult {
-    run_terminal_command_impl(root, command, timeout_secs, Some(tx), Some(cancelled))
 }
 
 fn probe_ollama_tags(clean_url: &str) -> Result<(String, Value), String> {
@@ -880,23 +737,6 @@ fn probe_ollama_tags(clean_url: &str) -> Result<(String, Value), String> {
         }
     }
     Err(last_err)
-}
-
-fn probe_ollama_anthropic_support(base_url: &str) -> bool {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(2))
-        .build();
-    let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-    match agent
-        .post(&url)
-        .set("x-api-key", "ollama")
-        .set("anthropic-version", "2023-06-01")
-        .send_json(json!({}))
-    {
-        Ok(_) => true,
-        Err(ureq::Error::Status(code, _)) => code != 404 && code != 405 && code != 501,
-        Err(_) => false,
-    }
 }
 
 fn check_ollama_status(raw_url: &str) -> Value {
@@ -963,15 +803,12 @@ fn check_ollama_status(raw_url: &str) -> Value {
         embedding_models.push("nomic-embed-text".to_string());
     }
 
-    let anthropic_supported = probe_ollama_anthropic_support(&effective_url);
-
     json!({
         "connected": true,
         "baseUrl": effective_url,
         "models": models,
         "embeddingModels": embedding_models,
-        "recommendedContextLength": 64000,
-        "anthropicApiSupported": anthropic_supported
+        "recommendedContextLength": 64000
     })
 }
 
@@ -1036,112 +873,36 @@ fn warmup_ollama_model(
     })
 }
 
-const MAX_NATIVE_TURNS: usize = 16;
-
-fn send_sse(tx: &mpsc::Sender<Vec<u8>>, cancelled: &AtomicBool, payload: Value) -> bool {
-    if cancelled.load(Ordering::Relaxed) {
-        return false;
-    }
+fn send_sse(tx: &mpsc::Sender<Vec<u8>>, payload: Value) {
     let line = format!("data: {}\n\n", payload);
-    if tx.send(line.into_bytes()).is_err() {
-        cancelled.store(true, Ordering::Relaxed);
-        return false;
-    }
-    true
-}
-
-fn init_workspace_project_rust(
-    state: &AppBackendState,
-    raw_name: &str,
-    parent_dir: Option<&str>,
-) -> Result<(WorkspaceInfo, Vec<FileNode>), String> {
-    let clean: String = raw_name
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let clean_name = clean.trim_matches('-');
-    let final_name = if clean_name.is_empty() {
-        "my-project"
-    } else {
-        clean_name
-    };
-
-    let base_dir = match parent_dir {
-        Some(p) if !p.trim().is_empty() && Path::new(p.trim()).is_dir() => PathBuf::from(p.trim()),
-        _ => default_fallback_dir().join("ForgeProjects"),
-    };
-    let target = base_dir.join(final_name);
-    fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-    let canon = fs::canonicalize(&target).unwrap_or(target);
-    *state.workspace_root.lock().unwrap() = Some(canon);
-    Ok(build_workspace_info(state))
-}
-
-fn apply_targeted_edit(
-    original: &str,
-    old_string: &str,
-    new_string: &str,
-    replace_all: bool,
-) -> Result<String, String> {
-    if old_string.is_empty() {
-        return Ok(new_string.to_string());
-    }
-    if replace_all {
-        if !original.contains(old_string) {
-            return Err("Target text (`old_string`) was not found in file.".to_string());
-        }
-        return Ok(original.replace(old_string, new_string));
-    }
-    let Some(idx) = original.find(old_string) else {
-        return Err("Target text (`old_string`) was not found in file.".to_string());
-    };
-    if original[idx + old_string.len()..].contains(old_string) {
-        return Err(
-            "Target text (`old_string`) appears multiple times; provide more surrounding context or set replace_all: true."
-                .to_string(),
-        );
-    }
-    let mut out = String::with_capacity(original.len() - old_string.len() + new_string.len());
-    out.push_str(&original[..idx]);
-    out.push_str(new_string);
-    out.push_str(&original[idx + old_string.len()..]);
-    Ok(out)
+    let _ = tx.send(line.into_bytes());
 }
 
 fn try_official_claude_cli(
-    state: &Arc<AppBackendState>,
     root_opt: Option<&Path>,
     effective_ollama_url: &str,
     chosen_model: &str,
     context_len: usize,
     sampling: SamplingParams,
     augmented_prompt: &str,
+    auto_apply: bool,
     auto_run_terminal: bool,
     tx: &mpsc::Sender<Vec<u8>>,
-    cancelled: &Arc<AtomicBool>,
 ) -> bool {
     #[cfg(target_os = "windows")]
     let candidates = ["claude.exe", "claude.cmd", "claude"];
     #[cfg(not(target_os = "windows"))]
     let candidates = ["claude"];
 
-    let mut allowed = vec!["Read", "Glob", "Grep", "Edit", "Write", "MultiEdit"];
-    let mut disallowed = Vec::new();
+    let mut allowed = vec!["Read", "Glob", "Grep"];
+    if auto_apply {
+        allowed.push("Edit");
+        allowed.push("Write");
+    }
     if auto_run_terminal {
         allowed.push("Bash");
-    } else {
-        disallowed.push("Bash");
     }
-
     let allowed_tools = allowed.join(",");
-    let disallowed_tools = disallowed.join(",");
     let ctx_str = context_len.clamp(4096, 64000).to_string();
     let temp_str = format!("{:.2}", sampling.temperature);
     let top_p_str = format!("{:.2}", sampling.top_p);
@@ -1151,11 +912,8 @@ fn try_official_claude_cli(
         .unwrap_or_else(default_fallback_dir);
 
     for bin in candidates {
-        if cancelled.load(Ordering::Relaxed) {
-            return true;
-        }
         let mut cmd = Command::new(bin);
-        let mut args = vec![
+        cmd.args([
             "-p",
             augmented_prompt,
             "--output-format",
@@ -1165,25 +923,20 @@ fn try_official_claude_cli(
             "--model",
             chosen_model,
             "--max-turns",
-            "20",
+            "6",
             "--allowedTools",
             &allowed_tools,
-        ];
-        if !disallowed_tools.is_empty() {
-            args.push("--disallowedTools");
-            args.push(&disallowed_tools);
-        }
-        cmd.args(&args)
-            .current_dir(&cwd)
-            .env("ANTHROPIC_BASE_URL", effective_ollama_url)
-            .env("ANTHROPIC_AUTH_TOKEN", "ollama")
-            .env("ANTHROPIC_API_KEY", "")
-            .env("OLLAMA_CONTEXT_LENGTH", &ctx_str)
-            .env("OLLAMA_TEMPERATURE", &temp_str)
-            .env("OLLAMA_TOP_P", &top_p_str)
-            .env("OLLAMA_REPEAT_PENALTY", &repeat_str)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        ])
+        .current_dir(&cwd)
+        .env("ANTHROPIC_BASE_URL", effective_ollama_url)
+        .env("ANTHROPIC_AUTH_TOKEN", "ollama")
+        .env("ANTHROPIC_API_KEY", "")
+        .env("OLLAMA_CONTEXT_LENGTH", &ctx_str)
+        .env("OLLAMA_TEMPERATURE", &temp_str)
+        .env("OLLAMA_TOP_P", &top_p_str)
+        .env("OLLAMA_REPEAT_PENALTY", &repeat_str)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
         #[cfg(target_os = "windows")]
         cmd.creation_flags(0x08000000);
@@ -1194,21 +947,14 @@ fn try_official_claude_cli(
 
         send_sse(
             tx,
-            cancelled,
             json!({ "type": "mode", "label": format!("Claude Code SDK CLI -> Ollama ({chosen_model})") }),
         );
 
         let mut emitted_text = false;
         let mut streamed_in_turn = false;
-        let mut mutated_workspace = false;
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
-                if cancelled.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return true;
-                }
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -1227,11 +973,7 @@ fn try_official_claude_cli(
                         if !delta_txt.is_empty() {
                             emitted_text = true;
                             streamed_in_turn = true;
-                            if !send_sse(tx, cancelled, json!({ "type": "text_delta", "delta": delta_txt })) {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                return true;
-                            }
+                            send_sse(tx, json!({ "type": "text_delta", "delta": delta_txt }));
                         }
                     }
                 } else if ev_type == "assistant" {
@@ -1246,15 +988,11 @@ fn try_official_claude_cli(
                                 if let Some(txt) = block.get("text").and_then(|v| v.as_str()) {
                                     if !txt.is_empty() {
                                         emitted_text = true;
-                                        send_sse(tx, cancelled, json!({ "type": "text_delta", "delta": txt }));
+                                        send_sse(tx, json!({ "type": "text_delta", "delta": txt }));
                                     }
                                 }
                             } else if btype == "tool_use" {
-                                emitted_text = true;
                                 let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("Tool");
-                                if matches!(name, "Write" | "Edit" | "MultiEdit" | "Bash") {
-                                    mutated_workspace = true;
-                                }
                                 let input = block.get("input").cloned().unwrap_or(json!({}));
                                 let summary = input
                                     .get("file_path")
@@ -1266,7 +1004,6 @@ fn try_official_claude_cli(
                                     .to_string();
                                 send_sse(
                                     tx,
-                                    cancelled,
                                     json!({
                                         "type": "tool_trace",
                                         "trace": {
@@ -1285,7 +1022,7 @@ fn try_official_claude_cli(
                     if let Some(res_txt) = val.get("result").and_then(|v| v.as_str()) {
                         if !res_txt.is_empty() {
                             emitted_text = true;
-                            send_sse(tx, cancelled, json!({ "type": "text_delta", "delta": res_txt }));
+                            send_sse(tx, json!({ "type": "text_delta", "delta": res_txt }));
                         }
                     }
                 }
@@ -1294,10 +1031,6 @@ fn try_official_claude_cli(
 
         let status = child.wait().ok();
         if emitted_text || status.map(|s| s.success()).unwrap_or(false) {
-            if mutated_workspace && root_opt.is_some() {
-                let (info, tree) = build_workspace_info(state);
-                send_sse(tx, cancelled, json!({ "type": "workspace_updated", "info": info, "tree": tree }));
-            }
             return true;
         }
     }
@@ -1305,231 +1038,24 @@ fn try_official_claude_cli(
     false
 }
 
-fn apply_workspace_edit(
-    state: &AppBackendState,
-    root: &Path,
-    trace_id: &str,
-    tool_label: &str,
-    rel_raw: &str,
-    new_content: &str,
-    summary: &str,
-    tx: &mpsc::Sender<Vec<u8>>,
-    cancelled: &AtomicBool,
-) -> Result<String, String> {
-    let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let full_target = resolve_confined_path(&real_root, rel_raw)?;
-    let rel = full_target
-        .strip_prefix(&real_root)
-        .unwrap_or(&full_target)
-        .to_string_lossy()
-        .replace('\\', "/");
-
-    if let Some(parent) = full_target.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    fs::write(&full_target, new_content).map_err(|e| e.to_string())?;
-    let (info, tree) = build_workspace_info(state);
-    send_sse(
-        tx,
-        cancelled,
-        json!({ "type": "workspace_updated", "info": info, "tree": tree }),
-    );
-
-    send_sse(
-        tx,
-        cancelled,
-        json!({
-            "type": "tool_trace",
-            "trace": {
-                "id": trace_id,
-                "toolName": tool_label,
-                "inputSummary": rel,
-                "status": "completed",
-                "outputSummary": format!("{} bytes written", new_content.len())
-            }
-        }),
-    );
-    send_sse(
-        tx,
-        cancelled,
-        json!({
-            "type": "file_applied",
-            "filePath": rel,
-            "content": new_content,
-            "summary": summary
-        }),
-    );
-
-    Ok(format!("Applied edit to {rel} ({} bytes).", new_content.len()))
-}
-
 fn execute_agent_tool(
-    state: &Arc<AppBackendState>,
+    root_opt: Option<&Path>,
     name: &str,
     input: &Value,
+    auto_apply: bool,
     auto_run_terminal: bool,
     tx: &mpsc::Sender<Vec<u8>>,
-    cancelled: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let trace_id = next_id("tr");
-
-    if name == "init_workspace" {
-        let project_name = input
-            .get("name")
-            .or_else(|| input.get("projectName"))
-            .or_else(|| input.get("project"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("my-project");
-        let parent_dir = input.get("path").and_then(|v| v.as_str());
-        let (info, tree) = init_workspace_project_rust(state, project_name, parent_dir)?;
-        send_sse(
-            tx,
-            cancelled,
-            json!({ "type": "workspace_updated", "info": info, "tree": tree }),
-        );
-        send_sse(
-            tx,
-            cancelled,
-            json!({
-                "type": "tool_trace",
-                "trace": {
-                    "id": trace_id,
-                    "toolName": "Project",
-                    "inputSummary": format!("Initialized {}", info.name),
-                    "status": "completed",
-                    "outputSummary": info.root_path
-                }
-            }),
-        );
-        return Ok(format!(
-            "Initialized project workspace \"{}\" at {}. You can now create files and folders inside it.",
-            info.name, info.root_path
-        ));
-    }
-
-    let root_opt = state.workspace_root.lock().unwrap().clone();
-
-    if name == "list_files" {
-        let Some(root) = root_opt.as_deref() else {
-            return Err("No project workspace folder is open. Open a local folder or call init_workspace first.".to_string());
-        };
-        let sub_dir = input
-            .get("path")
-            .or_else(|| input.get("directory"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let target_dir = if sub_dir.trim().is_empty() {
-            root.to_path_buf()
-        } else {
-            resolve_confined_path(root, sub_dir)?
-        };
-        let mut files = Vec::new();
-        list_code_files(&target_dir, root, &mut files);
-        let total = files.len();
-        files.truncate(200);
-        send_sse(
-            tx,
-            cancelled,
-            json!({
-                "type": "tool_trace",
-                "trace": {
-                    "id": trace_id,
-                    "toolName": "Glob",
-                    "inputSummary": if sub_dir.is_empty() { "." } else { sub_dir },
-                    "status": "completed",
-                    "outputSummary": format!("{total} files")
-                }
-            }),
-        );
-        if total == 0 {
-            return Ok("(workspace is empty)".to_string());
-        }
-        return Ok(if total > 200 {
-            format!("{}\n... ({} more files)", files.join("\n"), total - 200)
-        } else {
-            files.join("\n")
-        });
-    }
-
-    if name == "search_code" {
-        let Some(root) = root_opt.as_deref() else {
-            return Err("No project workspace folder is open.".to_string());
-        };
-        let query = input
-            .get("query")
-            .or_else(|| input.get("pattern"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        if query.is_empty() {
-            return Err("search_code requires a non-empty query or pattern.".to_string());
-        }
-        let lower_q = query.to_lowercase();
-        let mut files = Vec::new();
-        list_code_files(root, root, &mut files);
-        let mut matches = Vec::new();
-        for rel in files {
-            if let Ok(full) = resolve_confined_path(root, &rel) {
-                if let Ok(content) = fs::read_to_string(&full) {
-                    for (idx, line) in content.lines().enumerate() {
-                        if line.to_lowercase().contains(&lower_q) {
-                            let snippet: String = line.trim().chars().take(200).collect();
-                            matches.push(format!("{rel}:{}: {snippet}", idx + 1));
-                            if matches.len() >= 60 {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if matches.len() >= 60 {
-                break;
-            }
-        }
-        send_sse(
-            tx,
-            cancelled,
-            json!({
-                "type": "tool_trace",
-                "trace": {
-                    "id": trace_id,
-                    "toolName": "Grep",
-                    "inputSummary": query,
-                    "status": "completed",
-                    "outputSummary": format!("{} matches", matches.len())
-                }
-            }),
-        );
-        return Ok(if matches.is_empty() {
-            format!("No matches found for \"{query}\".")
-        } else {
-            matches.join("\n")
-        });
-    }
-
     if name == "read_file" {
-        let Some(root) = root_opt.as_deref() else {
+        let Some(root) = root_opt else {
             return Err("No project workspace folder is open. Open a local folder first.".to_string());
         };
         let rel = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
         let full = resolve_confined_path(root, rel)?;
         let txt = fs::read_to_string(full).map_err(|e| e.to_string())?;
-        let start_line = input.get("startLine").and_then(|v| v.as_u64());
-        let end_line = input.get("endLine").and_then(|v| v.as_u64());
-        let output = if let Some(sl) = start_line.filter(|&n| n >= 1) {
-            let lines: Vec<&str> = txt.lines().collect();
-            let s = ((sl - 1) as usize).min(lines.len());
-            let e = end_line
-                .filter(|&el| el >= sl)
-                .map(|el| (el as usize).min(lines.len()))
-                .unwrap_or(lines.len());
-            lines[s..e].join("\n")
-        } else {
-            txt.clone()
-        };
         send_sse(
             tx,
-            cancelled,
             json!({
                 "type": "tool_trace",
                 "trace": {
@@ -1541,177 +1067,60 @@ fn execute_agent_tool(
                 }
             }),
         );
-        Ok(output)
-    } else if name == "create_file" {
-        let root = match root_opt {
-            Some(r) => r,
-            None => {
-                let (info, tree) = init_workspace_project_rust(state, "my-project", None)?;
-                send_sse(
-                    tx,
-                    cancelled,
-                    json!({ "type": "workspace_updated", "info": info, "tree": tree }),
-                );
-                PathBuf::from(info.root_path)
-            }
+        Ok(txt)
+    } else if name == "propose_file_edit" {
+        let Some(root) = root_opt else {
+            return Err("No project workspace folder is open. Open a local folder first.".to_string());
         };
         let rel = input
             .get("path")
-            .or_else(|| input.get("filePath"))
             .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if rel.trim().is_empty() {
-            return Err("create_file requires a relative file path.".to_string());
-        }
-        let content = input
-            .get("content")
-            .or_else(|| input.get("code"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let summary_default = format!("Create {}", rel.trim());
-        let summary = input
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&summary_default);
-        apply_workspace_edit(
-            state,
-            &root,
-            &trace_id,
-            "Write",
-            rel,
-            content,
-            summary,
-            tx,
-            cancelled,
-        )
-    } else if name == "patch_file" {
-        let Some(root) = root_opt.as_deref() else {
-            return Err("No project workspace folder is open.".to_string());
-        };
-        let rel = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
-        let old_str = input.get("old_string").and_then(|v| v.as_str()).unwrap_or("");
-        let new_str = input.get("new_string").and_then(|v| v.as_str()).unwrap_or("");
-        let replace_all = input
-            .get("replace_all")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let summary = input
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Patch file");
-        let full = resolve_confined_path(root, rel)?;
-        let original = fs::read_to_string(&full).map_err(|e| e.to_string())?;
-        let next_content = apply_targeted_edit(&original, old_str, new_str, replace_all)?;
-        apply_workspace_edit(
-            state,
-            root,
-            &trace_id,
-            "Edit",
-            rel,
-            &next_content,
-            summary,
-            tx,
-            cancelled,
-        )
-    } else if name == "propose_file_edit" {
-        let Some(root) = root_opt.as_deref() else {
-            return Err("No project workspace folder is open. Open a local folder first.".to_string());
-        };
-        let rel = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .replace('\\', "/");
         let new_content = input.get("content").and_then(|v| v.as_str()).unwrap_or("");
         let summary = input
             .get("summary")
             .and_then(|v| v.as_str())
             .unwrap_or("Update file");
-        apply_workspace_edit(
-            state,
-            root,
-            &trace_id,
-            "Edit",
-            rel,
-            new_content,
-            summary,
-            tx,
-            cancelled,
-        )
-    } else if name == "create_folder" {
-        let root = match root_opt {
-            Some(r) => r,
-            None => {
-                let (info, tree) = init_workspace_project_rust(state, "my-project", None)?;
-                send_sse(
-                    tx,
-                    cancelled,
-                    json!({ "type": "workspace_updated", "info": info, "tree": tree }),
-                );
-                PathBuf::from(info.root_path)
+
+        let full_target = resolve_confined_path(root, &rel)?;
+        let original = fs::read_to_string(&full_target).unwrap_or_default();
+        let status_str = if auto_apply { "applied" } else { "pending" };
+        if auto_apply {
+            if let Some(parent) = full_target.parent() {
+                let _ = fs::create_dir_all(parent);
             }
-        };
-        let rel = input
-            .get("path")
-            .or_else(|| input.get("folderPath"))
-            .or_else(|| input.get("dir"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let full = resolve_confined_path(&root, rel)?;
-        fs::create_dir_all(&full).map_err(|e| e.to_string())?;
-        let (info, tree) = build_workspace_info(state);
+            fs::write(&full_target, new_content).map_err(|e| e.to_string())?;
+        }
+        let proposal = json!({
+            "id": next_id("diff"),
+            "filePath": rel,
+            "originalContent": original,
+            "proposedContent": new_content,
+            "summary": summary,
+            "status": status_str,
+            "createdAt": now_ms()
+        });
         send_sse(
             tx,
-            cancelled,
-            json!({ "type": "workspace_updated", "info": info, "tree": tree }),
-        );
-        send_sse(
-            tx,
-            cancelled,
             json!({
                 "type": "tool_trace",
                 "trace": {
                     "id": trace_id,
-                    "toolName": "Folder",
+                    "toolName": "Edit",
                     "inputSummary": rel,
-                    "status": "completed",
-                    "outputSummary": "Directory created"
+                    "status": if auto_apply { "completed" } else { "queued" },
+                    "outputSummary": if auto_apply { "Applied to disk" } else { "Queued in Diff Reviewer" }
                 }
             }),
         );
-        Ok(format!("Successfully created directory \"{rel}\"."))
-    } else if name == "delete_file" {
-        let Some(root) = root_opt.as_deref() else {
-            return Err("No project workspace folder is open.".to_string());
-        };
-        let rel = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
-        let full = resolve_confined_path(root, rel)?;
-        let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        if full == real_root || !full.exists() {
-            return Err(format!("Cannot delete target: {rel}"));
-        }
-        if full.is_dir() {
-            fs::remove_dir_all(&full).map_err(|e| e.to_string())?;
+        send_sse(tx, json!({ "type": "diff_proposal", "proposal": proposal }));
+        Ok(if auto_apply {
+            format!("Applied edit to {rel}.")
         } else {
-            fs::remove_file(&full).map_err(|e| e.to_string())?;
-        }
-        let (info, tree) = build_workspace_info(state);
-        send_sse(
-            tx,
-            cancelled,
-            json!({ "type": "workspace_updated", "info": info, "tree": tree }),
-        );
-        send_sse(
-            tx,
-            cancelled,
-            json!({
-                "type": "tool_trace",
-                "trace": {
-                    "id": trace_id,
-                    "toolName": "Delete",
-                    "inputSummary": rel,
-                    "status": "completed",
-                    "outputSummary": "Deleted"
-                }
-            }),
-        );
-        Ok(format!("Deleted \"{rel}\"."))
+            format!("Queued diff proposal for {rel} in Diff Reviewer.")
+        })
     } else if name == "run_terminal" {
         let cmd = input.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
         let reason = input
@@ -1724,7 +1133,6 @@ fn execute_agent_tool(
         if auto_run_terminal {
             send_sse(
                 tx,
-                cancelled,
                 json!({
                     "type": "tool_trace",
                     "trace": {
@@ -1735,11 +1143,12 @@ fn execute_agent_tool(
                     }
                 }),
             );
-            let exec_cwd = root_opt.unwrap_or_else(default_fallback_dir);
-            let exec_res = run_terminal_command_impl(&exec_cwd, cmd, 30, None, Some(cancelled));
+            let exec_cwd = root_opt
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(default_fallback_dir);
+            let exec_res = run_terminal_command(&exec_cwd, cmd, 30);
             send_sse(
                 tx,
-                cancelled,
                 json!({
                     "type": "tool_trace",
                     "trace": {
@@ -1753,7 +1162,6 @@ fn execute_agent_tool(
             );
             send_sse(
                 tx,
-                cancelled,
                 json!({
                     "type": "terminal_proposal",
                     "proposal": {
@@ -1775,7 +1183,6 @@ fn execute_agent_tool(
         } else {
             send_sse(
                 tx,
-                cancelled,
                 json!({
                     "type": "tool_trace",
                     "trace": {
@@ -1789,7 +1196,6 @@ fn execute_agent_tool(
             );
             send_sse(
                 tx,
-                cancelled,
                 json!({
                     "type": "terminal_proposal",
                     "proposal": {
@@ -1817,47 +1223,15 @@ fn parse_single_tool_call_value(val: &Value) -> Option<(String, Value)> {
         .or_else(|| val.get("tool"))
         .and_then(|v| v.as_str())?;
 
-    let valid_tools = [
-        "init_workspace",
-        "init_project",
-        "create_project",
-        "list_files",
-        "list_dir",
-        "search_code",
-        "grep",
-        "Grep",
-        "Glob",
-        "create_file",
-        "write_file",
-        "Write",
-        "patch_file",
-        "create_folder",
-        "make_directory",
-        "mkdir",
-        "delete_file",
-        "read_file",
-        "Read",
-        "propose_file_edit",
-        "edit_file",
-        "Edit",
-        "run_terminal",
-        "terminal",
-        "Bash",
-        "bash",
-    ];
+    let valid_tools = ["read_file", "propose_file_edit", "run_terminal", "Read", "Edit", "Bash"];
     if !valid_tools.contains(&name) {
         return None;
     }
 
     let normalized_name = match name {
-        "init_project" | "create_project" => "init_workspace",
-        "list_dir" | "Glob" => "list_files",
-        "grep" | "Grep" => "search_code",
-        "write_file" | "Write" => "create_file",
-        "make_directory" | "mkdir" => "create_folder",
         "Read" => "read_file",
-        "Edit" | "edit_file" => "propose_file_edit",
-        "Bash" | "bash" | "terminal" => "run_terminal",
+        "Edit" => "propose_file_edit",
+        "Bash" => "run_terminal",
         other => other,
     };
 
@@ -1878,67 +1252,6 @@ fn parse_single_tool_call_value(val: &Value) -> Option<(String, Value)> {
     Some((normalized_name.to_string(), resolved_args))
 }
 
-fn collect_tool_calls_from_value(val: &Value, out: &mut Vec<(String, Value)>) {
-    if let Value::Array(arr) = val {
-        for item in arr {
-            if let Some(call) = parse_single_tool_call_value(item) {
-                out.push(call);
-            }
-        }
-        return;
-    }
-    if let Some(call) = parse_single_tool_call_value(val) {
-        out.push(call);
-    }
-}
-
-fn extract_balanced_json_objects(text: &str) -> Vec<String> {
-    let mut snippets = Vec::new();
-    let mut in_string = false;
-    let mut escape_next = false;
-    let mut depth: usize = 0;
-    let mut start: Option<usize> = None;
-    let mut open_char: char = '\0';
-
-    for (idx, ch) in text.char_indices() {
-        if escape_next {
-            escape_next = false;
-            continue;
-        }
-        if ch == '\\' && in_string {
-            escape_next = true;
-            continue;
-        }
-        if ch == '"' {
-            in_string = !in_string;
-            continue;
-        }
-        if in_string {
-            continue;
-        }
-
-        if depth == 0 && (ch == '{' || ch == '[') {
-            depth = 1;
-            start = Some(idx);
-            open_char = ch;
-        } else if depth > 0 {
-            if (open_char == '{' && ch == '{') || (open_char == '[' && ch == '[') {
-                depth += 1;
-            } else if (open_char == '{' && ch == '}') || (open_char == '[' && ch == ']') {
-                depth -= 1;
-                if depth == 0 {
-                    if let Some(s) = start.take() {
-                        let end_idx = idx + ch.len_utf8();
-                        snippets.push(text[s..end_idx].to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    snippets
-}
-
 fn extract_tool_calls_from_text(raw: &str) -> Vec<(String, Value)> {
     let mut results = Vec::new();
     let trimmed = raw.trim();
@@ -1946,54 +1259,66 @@ fn extract_tool_calls_from_text(raw: &str) -> Vec<(String, Value)> {
         return results;
     }
 
-    // 1. All tagged <tool_call>...</tool_call> blocks
-    let mut cursor = 0usize;
-    while let Some(rel_start) = trimmed[cursor..].find("<tool_call>") {
-        let content_start = cursor + rel_start + 11;
-        let rel_end = trimmed[content_start..]
-            .find("</tool_call>")
-            .unwrap_or(trimmed.len() - content_start);
-        let inner = trimmed[content_start..content_start + rel_end].trim();
+    // 1. Tagged <tool_call>...</tool_call>
+    if let Some(start_tag) = trimmed.find("<tool_call>") {
+        let after_start = &trimmed[start_tag + 11..];
+        let end_idx = after_start.find("</tool_call>").unwrap_or(after_start.len());
+        let inner = after_start[..end_idx].trim();
         if let Ok(val) = serde_json::from_str::<Value>(inner) {
-            collect_tool_calls_from_value(&val, &mut results);
+            if let Some(call) = parse_single_tool_call_value(&val) {
+                results.push(call);
+                return results;
+            }
         }
-        cursor = content_start + rel_end;
-        if trimmed[cursor..].starts_with("</tool_call>") {
-            cursor += 12;
-        } else {
-            break;
-        }
-    }
-    if !results.is_empty() {
-        return results;
     }
 
-    // 2. All fenced ```json ... ``` or ``` ... ``` blocks
-    cursor = 0;
-    while let Some(rel_start) = trimmed[cursor..].find("```") {
-        let after_tick = cursor + rel_start + 3;
-        let content_start = if trimmed[after_tick..].starts_with("json") {
-            after_tick + 4
+    // 2. Codeblocks ```json ... ```
+    if let Some(start_block) = trimmed.find("```") {
+        let after_tick = &trimmed[start_block + 3..];
+        let after_lang = if let Some(stripped) = after_tick.strip_prefix("json") {
+            stripped
         } else {
             after_tick
         };
-        let Some(rel_end) = trimmed[content_start..].find("```") else {
-            break;
-        };
-        let inner = trimmed[content_start..content_start + rel_end].trim();
-        if let Ok(val) = serde_json::from_str::<Value>(inner) {
-            collect_tool_calls_from_value(&val, &mut results);
+        if let Some(end_tick) = after_lang.find("```") {
+            let inner = after_lang[..end_tick].trim();
+            if let Ok(val) = serde_json::from_str::<Value>(inner) {
+                if let Some(call) = parse_single_tool_call_value(&val) {
+                    results.push(call);
+                    return results;
+                }
+            }
         }
-        cursor = content_start + rel_end + 3;
-    }
-    if !results.is_empty() {
-        return results;
     }
 
-    // 3. Balanced top-level JSON objects / arrays
-    for snippet in extract_balanced_json_objects(trimmed) {
-        if let Ok(val) = serde_json::from_str::<Value>(&snippet) {
-            collect_tool_calls_from_value(&val, &mut results);
+    // 3. Direct JSON object: e.g. {"name": "read_file", ...}
+    if let Some(first_brace) = trimmed.find('{') {
+        if let Some(last_brace) = trimmed.rfind('}') {
+            if last_brace > first_brace {
+                let candidate = &trimmed[first_brace..=last_brace];
+                if let Ok(val) = serde_json::from_str::<Value>(candidate) {
+                    if let Some(call) = parse_single_tool_call_value(&val) {
+                        results.push(call);
+                        return results;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Direct JSON array: [{"name": ...}]
+    if let Some(first_bracket) = trimmed.find('[') {
+        if let Some(last_bracket) = trimmed.rfind(']') {
+            if last_bracket > first_bracket {
+                let candidate = &trimmed[first_bracket..=last_bracket];
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(candidate) {
+                    for item in &arr {
+                        if let Some(call) = parse_single_tool_call_value(item) {
+                            results.push(call);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2001,7 +1326,7 @@ fn extract_tool_calls_from_text(raw: &str) -> Vec<(String, Value)> {
 }
 
 fn run_ollama_native_chat(
-    state: &Arc<AppBackendState>,
+    root_opt: Option<&Path>,
     effective_ollama_url: &str,
     chosen_model: &str,
     context_len: usize,
@@ -2009,114 +1334,36 @@ fn run_ollama_native_chat(
     system_prompt: &str,
     prompt: &str,
     history: Option<&[Value]>,
+    auto_apply: bool,
     auto_run_terminal: bool,
     tx: &mpsc::Sender<Vec<u8>>,
-    cancelled: &Arc<AtomicBool>,
 ) {
     send_sse(
         tx,
-        cancelled,
-        json!({ "type": "mode", "label": format!("Ollama Agent Loop ({chosen_model})") }),
+        json!({ "type": "mode", "label": format!("Ollama Native Chat ({chosen_model})") }),
     );
 
-    let tools = vec![
-        json!({
-            "type": "function",
-            "function": {
-                "name": "init_workspace",
-                "description": "Initialize a new project folder on the user PC and set it as the active workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "name": { "type": "string", "description": "Project name without spaces" },
-                        "description": { "type": "string", "description": "Short summary of the project" }
-                    },
-                    "required": ["name"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "list_files",
-                "description": "List all files in the workspace or a subdirectory.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Optional relative subdirectory path" }
-                    }
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "search_code",
-                "description": "Search for a text or symbol pattern across all workspace files with file paths and line numbers.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Text or symbol name to search for" }
-                    },
-                    "required": ["query"]
-                }
-            }
-        }),
-        json!({
+    let mut tools = Vec::new();
+    if root_opt.is_some() {
+        tools.push(json!({
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a file inside the open project workspace.",
+                "description": "Read a file inside the open project workspace. Only call this when you need to read a specific file for the user request. Never call for greetings or conversational chit-chat.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "Relative file path inside the workspace" },
-                        "startLine": { "type": "number", "description": "Optional 1-indexed start line" },
-                        "endLine": { "type": "number", "description": "Optional 1-indexed end line" }
+                        "path": { "type": "string", "description": "Relative file path inside the workspace" }
                     },
                     "required": ["path"]
                 }
             }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "create_file",
-                "description": "Create a new file with complete, runnable code in the workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Relative file path inside workspace" },
-                        "content": { "type": "string", "description": "Complete file content" },
-                        "summary": { "type": "string", "description": "Brief summary" }
-                    },
-                    "required": ["path", "content"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "patch_file",
-                "description": "Make a targeted search-and-replace edit inside an existing file.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Relative file path" },
-                        "old_string": { "type": "string", "description": "Exact existing snippet to replace" },
-                        "new_string": { "type": "string", "description": "Replacement snippet" },
-                        "replace_all": { "type": "boolean", "description": "Replace all occurrences if true" },
-                        "summary": { "type": "string", "description": "Short summary of changes" }
-                    },
-                    "required": ["path", "old_string", "new_string", "summary"]
-                }
-            }
-        }),
-        json!({
+        }));
+        tools.push(json!({
             "type": "function",
             "function": {
                 "name": "propose_file_edit",
-                "description": "Replace the full content of an existing file in the workspace.",
+                "description": "Propose or write complete updated content for a file in the workspace.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2127,51 +1374,23 @@ fn run_ollama_native_chat(
                     "required": ["path", "content", "summary"]
                 }
             }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "create_folder",
-                "description": "Create a new directory inside the workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Relative directory path" }
-                    },
-                    "required": ["path"]
-                }
+        }));
+    }
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "run_terminal",
+            "description": "Run a shell/terminal command in the workspace directory (e.g. npm test, git status, ollama list).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command to run" },
+                    "reason": { "type": "string", "description": "Why this command is needed" }
+                },
+                "required": ["command"]
             }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "delete_file",
-                "description": "Delete a file inside the workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Relative file path to delete" }
-                    },
-                    "required": ["path"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "run_terminal",
-                "description": "Run a shell/terminal command in the workspace directory (e.g. npm test, git status, ollama list).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string", "description": "Shell command to run" },
-                        "reason": { "type": "string", "description": "Why this command is needed" }
-                    },
-                    "required": ["command"]
-                }
-            }
-        }),
-    ];
+        }
+    }));
 
     let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
     if let Some(hist) = history {
@@ -2190,76 +1409,26 @@ fn run_ollama_native_chat(
         .build();
     let endpoint = format!("{}/api/chat", effective_ollama_url.trim_end_matches('/'));
     let num_ctx = context_len.clamp(4096, 64000);
-    let mut use_native_tools = true;
 
-    for _turn in 0..MAX_NATIVE_TURNS {
-        if cancelled.load(Ordering::Relaxed) {
-            break;
-        }
-        let build_req_body = |include_tools: bool, msgs: &[Value]| {
-            let mut body = json!({
-                "model": chosen_model,
-                "stream": true,
-                "keep_alive": "15m",
-                "messages": msgs,
-                "options": {
-                    "num_ctx": num_ctx,
-                    "temperature": sampling.temperature,
-                    "top_p": sampling.top_p,
-                    "repeat_penalty": sampling.repeat_penalty
-                }
-            });
-            if include_tools {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("tools".to_string(), json!(tools));
-                }
+    for _turn in 0..5 {
+        let req_body = json!({
+            "model": chosen_model,
+            "stream": true,
+            "keep_alive": "15m",
+            "tools": tools,
+            "messages": messages,
+            "options": {
+                "num_ctx": num_ctx,
+                "temperature": sampling.temperature,
+                "top_p": sampling.top_p,
+                "repeat_penalty": sampling.repeat_penalty
             }
-            body
-        };
+        });
 
-        let resp = match agent.post(&endpoint).send_json(build_req_body(use_native_tools, &messages)) {
+        let resp = match agent.post(&endpoint).send_json(req_body) {
             Ok(r) => r,
-            Err(ureq::Error::Status(400, err_resp)) if use_native_tools => {
-                let err_text = err_resp.into_string().unwrap_or_default();
-                if err_text.to_lowercase().contains("does not support tools") {
-                    use_native_tools = false;
-                    send_sse(
-                        tx,
-                        cancelled,
-                        json!({ "type": "mode", "label": format!("Ollama Text-Tool Fallback ({chosen_model})") }),
-                    );
-                    let fallback_instruction = "\n\nNOTE: This Ollama model does not support native function calling. To invoke a tool, output ONLY a <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call> block using one of: init_workspace, list_files, search_code, read_file, create_file, patch_file, propose_file_edit, create_folder, delete_file, run_terminal.";
-                    if let Some(sys_content) = messages.first_mut().and_then(|m| m.get_mut("content")) {
-                        if let Some(s) = sys_content.as_str() {
-                            *sys_content = Value::String(format!("{s}{fallback_instruction}"));
-                        }
-                    }
-                    match agent.post(&endpoint).send_json(build_req_body(false, &messages)) {
-                        Ok(retry_resp) => retry_resp,
-                        Err(e) => {
-                            send_sse(
-                                tx,
-                                cancelled,
-                                json!({ "type": "error", "message": format!("Ollama chat error: {e}") }),
-                            );
-                            break;
-                        }
-                    }
-                } else {
-                    send_sse(
-                        tx,
-                        cancelled,
-                        json!({ "type": "error", "message": format!("Ollama chat error HTTP 400: {err_text}") }),
-                    );
-                    break;
-                }
-            }
             Err(e) => {
-                send_sse(
-                    tx,
-                    cancelled,
-                    json!({ "type": "error", "message": format!("Ollama chat error: {e}") }),
-                );
+                send_sse(tx, json!({ "type": "error", "message": format!("Ollama chat error: {e}") }));
                 break;
             }
         };
@@ -2271,9 +1440,6 @@ fn run_ollama_native_chat(
         let reader = BufReader::new(resp.into_reader());
 
         for line in reader.lines().map_while(Result::ok) {
-            if cancelled.load(Ordering::Relaxed) {
-                return;
-            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -2295,20 +1461,18 @@ fn run_ollama_native_chat(
                             let head = full_content.trim_start();
                             if !head.is_empty() {
                                 checked_tool_call_start = true;
-                                if head.starts_with("<tool_call")
-                                    || head.starts_with("{\"name\"")
-                                    || head.starts_with("{\"tool\"")
-                                    || head.starts_with("{\"function\"")
+                                if head.starts_with('{')
+                                    || head.starts_with("<tool_call")
+                                    || head.starts_with("```json")
+                                    || head.starts_with('[')
                                 {
                                     is_buffering_tool_call = true;
                                 }
                             }
                         }
 
-                        if !is_buffering_tool_call
-                            && !send_sse(tx, cancelled, json!({ "type": "text_delta", "delta": txt }))
-                        {
-                            return;
+                        if !is_buffering_tool_call {
+                            send_sse(tx, json!({ "type": "text_delta", "delta": txt }));
                         }
                     }
                 }
@@ -2318,136 +1482,68 @@ fn run_ollama_native_chat(
             }
         }
 
-        let mut final_tool_calls: Vec<(String, String, Value)> = Vec::new();
+        let mut final_tool_calls: Vec<(String, Value)> = Vec::new();
         for ntc in native_tool_calls {
-            let call_id = ntc
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| next_id("call"));
-            let raw_name = ntc
+            let name = ntc
                 .get("function")
                 .and_then(|f| f.get("name"))
                 .or_else(|| ntc.get("name"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let mut raw_args = ntc
+                .unwrap_or("")
+                .to_string();
+            let args = ntc
                 .get("function")
                 .and_then(|f| f.get("arguments"))
                 .or_else(|| ntc.get("arguments"))
                 .cloned()
                 .unwrap_or(json!({}));
-            if let Some(arg_str) = raw_args.as_str() {
-                raw_args = serde_json::from_str::<Value>(arg_str).unwrap_or(json!({}));
-            }
-            if let Some((norm_name, norm_args)) =
-                parse_single_tool_call_value(&json!({ "name": raw_name, "arguments": raw_args }))
-            {
-                final_tool_calls.push((call_id, norm_name, norm_args));
+            if !name.is_empty() {
+                final_tool_calls.push((name, args));
             }
         }
 
         if final_tool_calls.is_empty() {
-            for (name, args) in extract_tool_calls_from_text(&full_content) {
-                final_tool_calls.push((next_id("call"), name, args));
+            let extracted = extract_tool_calls_from_text(&full_content);
+            if !extracted.is_empty() {
+                final_tool_calls = extracted;
             }
         }
 
         if is_buffering_tool_call && final_tool_calls.is_empty() && !full_content.is_empty() {
-            send_sse(tx, cancelled, json!({ "type": "text_delta", "delta": full_content }));
+            send_sse(tx, json!({ "type": "text_delta", "delta": full_content }));
         }
 
         if final_tool_calls.is_empty() {
             break;
         }
 
-        let assistant_tool_calls_payload: Vec<Value> = final_tool_calls
-            .iter()
-            .map(|(cid, name, args)| {
-                json!({
-                    "id": cid,
-                    "type": "function",
-                    "function": {
-                        "name": name,
-                        "arguments": args
-                    }
-                })
-            })
-            .collect();
-
-        messages.push(json!({
-            "role": "assistant",
-            "content": full_content,
-            "tool_calls": assistant_tool_calls_payload
-        }));
-
-        for (cid, name, args) in &final_tool_calls {
-            if cancelled.load(Ordering::Relaxed) {
-                return;
-            }
-            let out = execute_agent_tool(
-                state,
-                name,
-                args,
-                auto_run_terminal,
-                tx,
-                cancelled,
-            )
-            .unwrap_or_else(|e| format!("Error: {e}"));
-            messages.push(json!({
+        let mut tool_results_for_model = Vec::new();
+        for (name, args) in &final_tool_calls {
+            let out = execute_agent_tool(root_opt, name, args, auto_apply, auto_run_terminal, tx)
+                .unwrap_or_else(|e| format!("Error: {e}"));
+            tool_results_for_model.push(json!({
                 "role": "tool",
-                "tool_name": name,
-                "tool_call_id": cid,
                 "content": out
             }));
         }
-    }
-}
 
-fn format_gate_feedback(body: &Value) -> String {
-    let Some(feedback) = body.get("gateFeedback") else {
-        return String::new();
-    };
-    let mut sections = Vec::new();
-    if let Some(terminal) = feedback.get("terminal").and_then(|v| v.as_array()) {
-        let lines: Vec<String> = terminal
-            .iter()
-            .take(8)
-            .filter_map(|t| {
-                let cmd = t.get("command").and_then(|v| v.as_str())?;
-                let status = t.get("status").and_then(|v| v.as_str())?;
-                let exit_str = t
-                    .get("exitCode")
-                    .and_then(|v| v.as_i64())
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "?".to_string());
-                let out_summary = t.get("outputSummary").and_then(|v| v.as_str()).unwrap_or("");
-                let exit_info = if status == "executed" {
-                    if out_summary.is_empty() {
-                        format!("executed (exit {exit_str})")
-                    } else {
-                        format!("executed (exit {exit_str}): {out_summary}")
-                    }
-                } else {
-                    status.to_string()
-                };
-                Some(format!("- `{cmd}`: {exit_info}"))
-            })
-            .collect();
-        if !lines.is_empty() {
-            sections.push(format!("Recent PC Terminal decisions & outputs:\n{}", lines.join("\n")));
+        let assistant_msg = json!({
+            "role": "assistant",
+            "content": full_content
+        });
+        messages.push(assistant_msg);
+        for tr in tool_results_for_model {
+            messages.push(tr);
         }
     }
-    sections.join("\n\n")
 }
 
+
 fn run_agent_stream(
-    state: Arc<AppBackendState>,
+    root_opt: Option<PathBuf>,
     body: Value,
     tx: mpsc::Sender<Vec<u8>>,
-    cancelled: Arc<AtomicBool>,
 ) {
-    let root_opt = state.workspace_root.lock().unwrap().clone();
     let prompt = body
         .get("prompt")
         .and_then(|v| v.as_str())
@@ -2455,12 +1551,7 @@ fn run_agent_stream(
         .trim()
         .to_string();
     if prompt.is_empty() {
-        send_sse(
-            &tx,
-            &cancelled,
-            json!({ "type": "error", "message": "Prompt cannot be empty." }),
-        );
-        send_sse(&tx, &cancelled, json!({ "type": "done" }));
+        send_sse(&tx, json!({ "type": "error", "message": "Prompt cannot be empty." }));
         return;
     }
 
@@ -2471,8 +1562,7 @@ fn run_agent_stream(
     let ollama_url = match validate_local_ollama_url(raw_url) {
         Ok(u) => u,
         Err(e) => {
-            send_sse(&tx, &cancelled, json!({ "type": "error", "message": e }));
-            send_sse(&tx, &cancelled, json!({ "type": "done" }));
+            send_sse(&tx, json!({ "type": "error", "message": e }));
             return;
         }
     };
@@ -2497,6 +1587,10 @@ fn run_agent_stream(
         .get("useVectorRag")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let auto_apply = body
+        .get("autoApplyEdits")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let auto_run_terminal = body
         .get("autoRunTerminal")
         .and_then(|v| v.as_bool())
@@ -2505,14 +1599,13 @@ fn run_agent_stream(
         .get("activeFilePath")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let gate_feedback_block = format_gate_feedback(&body);
 
     let mut rag_context = String::new();
     if use_rag {
         if let Some(root) = root_opt.as_deref() {
             let (hits, _) = query_vectors(root, &prompt, &ollama_url, &embedding_model, 3);
             if !hits.is_empty() {
-                send_sse(&tx, &cancelled, json!({ "type": "rag_hits", "hits": hits }));
+                send_sse(&tx, json!({ "type": "rag_hits", "hits": hits }));
                 rag_context = hits
                     .iter()
                     .map(|h| {
@@ -2537,7 +1630,6 @@ fn run_agent_stream(
     if !connected {
         send_sse(
             &tx,
-            &cancelled,
             json!({
                 "type": "error",
                 "message": format!(
@@ -2546,7 +1638,7 @@ fn run_agent_stream(
                 )
             }),
         );
-        send_sse(&tx, &cancelled, json!({ "type": "done" }));
+        send_sse(&tx, json!({ "type": "done" }));
         return;
     }
 
@@ -2555,10 +1647,6 @@ fn run_agent_stream(
         .and_then(|v| v.as_str())
         .unwrap_or(&ollama_url)
         .to_string();
-    let anthropic_supported = status
-        .get("anthropicApiSupported")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
 
     let chosen_model = status
         .get("models")
@@ -2580,39 +1668,10 @@ fn run_agent_stream(
     let mut file_list = Vec::new();
     if let Some(root) = root_opt.as_deref() {
         list_code_files(root, root, &mut file_list);
-        file_list.truncate(60);
+        file_list.truncate(40);
     }
 
-    let history = body.get("history").and_then(|v| v.as_array());
-    let history_block = history
-        .map(|hist| {
-            let items: Vec<String> = hist
-                .iter()
-                .rev()
-                .take(6)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .filter_map(|m| {
-                    let role = m.get("role").and_then(|v| v.as_str())?;
-                    let content = m.get("content").and_then(|v| v.as_str())?;
-                    if content.trim().is_empty() {
-                        return None;
-                    }
-                    let snippet: String = content.chars().take(1200).collect();
-                    Some(format!("{}: {snippet}", role.to_uppercase()))
-                })
-                .collect();
-            if items.is_empty() {
-                String::new()
-            } else {
-                format!("Recent conversation:\n{}", items.join("\n\n"))
-            }
-        })
-        .unwrap_or_default();
-
     let augmented_prompt = [
-        history_block,
         active_file
             .as_ref()
             .map(|f| format!("Active file in editor: {f}"))
@@ -2622,7 +1681,6 @@ fn run_agent_stream(
         } else {
             format!("Relevant workspace context:\n{rag_context}")
         },
-        gate_feedback_block.clone(),
         format!("User request:\n{prompt}"),
     ]
     .into_iter()
@@ -2630,39 +1688,34 @@ fn run_agent_stream(
     .collect::<Vec<_>>()
     .join("\n\n");
 
-    if anthropic_supported
-        && try_official_claude_cli(
-            &state,
-            root_opt.as_deref(),
-            &effective_ollama_url,
-            &chosen_model,
-            context_len,
-            sampling,
-            &augmented_prompt,
-            auto_run_terminal,
-            &tx,
-            &cancelled,
-        )
-    {
-        send_sse(&tx, &cancelled, json!({ "type": "done" }));
+    if try_official_claude_cli(
+        root_opt.as_deref(),
+        &effective_ollama_url,
+        &chosen_model,
+        context_len,
+        sampling,
+        &augmented_prompt,
+        auto_apply,
+        auto_run_terminal,
+        &tx,
+    ) {
+        send_sse(&tx, json!({ "type": "done" }));
         return;
     }
 
+    let history = body.get("history").and_then(|v| v.as_array());
+
     let workspace_line = match root_opt.as_deref() {
         Some(r) => format!(
-            "Workspace folder: {}\nProject files (first 60; call list_files for full list):\n{}",
+            "Workspace folder: {}\nProject files in workspace:\n{}",
             r.to_string_lossy(),
-            if file_list.is_empty() {
-                "(empty workspace folder)".to_string()
-            } else {
-                file_list.join("\n")
-            }
+            if file_list.is_empty() { "(empty workspace folder)".to_string() } else { file_list.join("\n") }
         ),
-        None => "No project workspace folder is currently open. If the user asks to create or scaffold a new project or website, invoke `init_workspace` first.".to_string(),
+        None => "No project workspace folder is open. If the user wants to read or edit code, advise them to click 'Open Project Folder' in the sidebar.".to_string(),
     };
 
     let system_prompt = format!(
-        "You are ForgeCode Agent, an autonomous software development agent executing locally on the user PC.\n{}\n{}\n{}\n{}\n\nCRITICAL AGENT RULES:\n1. TAKE ACTION DIRECTLY: Use tools (`init_workspace`, `list_files`, `search_code`, `read_file`, `create_file`, `patch_file`, `propose_file_edit`, `create_folder`, `run_terminal`) to inspect and build projects.\n2. TARGETED EDITS: Prefer `patch_file` for editing existing files; use `create_file` for new files.\n3. COMMAND PERMISSION: File edits apply directly, so continue coding smoothly; only `run_terminal` may ask user permission unless Always Allow is on. If a terminal command is queued for user permission, tell the user instead of retrying the same command.\n4. COMPLETE CODE: Always write full, runnable code without placeholders or TODOs.\n5. FORMAT: Always invoke tools properly. Never output raw JSON tool calls in plain text.\n6. GREETINGS ONLY: Only reply in conversational text when the user asks a purely conceptual question or sends a greeting.",
+        "You are ForgeCode Local, an offline software development assistant.\n{}\n{}\n{}\n\nRULES:\n1. GREETINGS & CASUAL CHAT: If the user says 'hello', 'hi', 'how are you', or asks a general question, reply directly with friendly, helpful plain text. DO NOT invoke any tools for greetings or general conversation.\n2. TOOL USAGE: Only invoke a tool when the user's task specifically requires reading, modifying, or executing files in the workspace.\n3. NO GUESSING: Do not assume or guess filenames like 'README.md' unless they appear in the Project files list above or the user explicitly asks for them.\n4. FORMAT: Never output raw JSON tool calls (like '{{\"name\": ...}}') in your message text. Always invoke tools properly.",
         workspace_line,
         active_file
             .as_ref()
@@ -2672,12 +1725,11 @@ fn run_agent_stream(
             String::new()
         } else {
             format!("Relevant code context:\n{rag_context}")
-        },
-        gate_feedback_block
+        }
     );
 
     run_ollama_native_chat(
-        &state,
+        root_opt.as_deref(),
         &effective_ollama_url,
         &chosen_model,
         context_len,
@@ -2685,12 +1737,12 @@ fn run_agent_stream(
         &system_prompt,
         &prompt,
         history.map(|v| v.as_slice()),
+        auto_apply,
         auto_run_terminal,
         &tx,
-        &cancelled,
     );
 
-    send_sse(&tx, &cancelled, json!({ "type": "done" }));
+    send_sse(&tx, json!({ "type": "done" }));
 }
 
 fn url_decode(input: &str) -> String {
@@ -2731,56 +1783,26 @@ fn parse_query(raw_url: &str) -> (&str, HashMap<String, String>) {
     }
 }
 
-fn extract_allowed_origin(request: &tiny_http::Request) -> Option<String> {
-    for h in request.headers() {
-        if h.field.equiv("Origin") {
-            let val = h.value.as_str().trim();
-            let allowed = matches!(
-                val,
-                "http://tauri.localhost"
-                    | "https://tauri.localhost"
-                    | "tauri://localhost"
-                    | "http://localhost:3000"
-                    | "http://127.0.0.1:3000"
-                    | "http://localhost:1420"
-                    | "http://127.0.0.1:1420"
-            );
-            if allowed {
-                return Some(val.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn cors_headers(allowed_origin: Option<&str>) -> Vec<Header> {
-    let mut headers = vec![
-        Header::from_bytes(&b"Vary"[..], &b"Origin"[..]).unwrap(),
+fn cors_headers() -> Vec<Header> {
+    vec![
+        Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
         Header::from_bytes(
             &b"Access-Control-Allow-Methods"[..],
             &b"GET, POST, DELETE, OPTIONS"[..],
         )
         .unwrap(),
-        Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type"[..]).unwrap(),
-    ];
-    if let Some(origin) = allowed_origin {
-        if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], origin.as_bytes()) {
-            headers.push(h);
-        }
-    }
-    headers
+        Header::from_bytes(
+            &b"Access-Control-Allow-Headers"[..],
+            &b"Content-Type"[..],
+        )
+        .unwrap(),
+    ]
 }
 
-fn json_response(
-    status: u16,
-    body: Value,
-    allowed_origin: Option<&str>,
-) -> Response<io::Cursor<Vec<u8>>> {
+fn json_response(status: u16, body: Value) -> Response<io::Cursor<Vec<u8>>> {
     let mut resp = Response::from_string(body.to_string()).with_status_code(StatusCode(status));
-    resp.add_header(
-        Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap(),
-    );
-    for h in cors_headers(allowed_origin) {
+    resp.add_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap());
+    for h in cors_headers() {
         resp.add_header(h);
     }
     resp
@@ -3202,18 +2224,13 @@ pub fn start_embedded_server() -> String {
         .expect("failed to inspect bound local socket");
     let base_url = format!("http://127.0.0.1:{}", addr.port());
 
-    const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
-
     thread::spawn(move || {
         for mut request in server.incoming_requests() {
             let state = Arc::clone(&state);
             thread::spawn(move || {
-                let allowed_origin = extract_allowed_origin(&request);
-                let origin_ref = allowed_origin.as_deref();
-
                 if *request.method() == Method::Options {
                     let mut resp = Response::empty(204);
-                    for h in cors_headers(origin_ref) {
+                    for h in cors_headers() {
                         resp.add_header(h);
                     }
                     let _ = request.respond(resp);
@@ -3226,33 +2243,13 @@ pub fn start_embedded_server() -> String {
 
                 let mut body_str = String::new();
                 if method == Method::Post {
-                    let mut limited = request
-                        .as_reader()
-                        .take((MAX_HTTP_BODY_BYTES + 1) as u64);
-                    let mut buf = Vec::new();
-                    if limited.read_to_end(&mut buf).is_err() {
-                        let _ = request.respond(json_response(
-                            400,
-                            json!({ "error": "Failed to read request body." }),
-                            origin_ref,
-                        ));
-                        return;
-                    }
-                    if buf.len() > MAX_HTTP_BODY_BYTES {
-                        let _ = request.respond(json_response(
-                            413,
-                            json!({ "error": "Request payload too large (max 4 MB)." }),
-                            origin_ref,
-                        ));
-                        return;
-                    }
-                    body_str = String::from_utf8_lossy(&buf).to_string();
+                    let _ = request.as_reader().read_to_string(&mut body_str);
                 }
                 let body_json: Value = serde_json::from_str(&body_str).unwrap_or(json!({}));
 
                 if path == "/api/health" && method == Method::Get {
                     let (info, _) = build_workspace_info(&state);
-                    let _ = request.respond(json_response(200, json!({ "ok": true, "workspace": info }), origin_ref));
+                    let _ = request.respond(json_response(200, json!({ "ok": true, "workspace": info })));
                 } else if path == "/api/workspace" && method == Method::Get {
                     let (info, tree) = build_workspace_info(&state);
                     let _ = request.respond(json_response(
@@ -3261,7 +2258,6 @@ pub fn start_embedded_server() -> String {
                             "info": info,
                             "tree": tree
                         }),
-                        origin_ref,
                     ));
                 } else if path == "/api/workspace/open" && method == Method::Post {
                     let req_path = body_json
@@ -3274,14 +2270,12 @@ pub fn start_embedded_server() -> String {
                         let _ = request.respond(json_response(
                             400,
                             json!({ "error": format!("Directory does not exist: {req_path}") }),
-                            origin_ref,
                         ));
                         return;
                     }
-                    let canon = fs::canonicalize(&target).unwrap_or(target);
-                    *state.workspace_root.lock().unwrap() = Some(canon);
+                    *state.workspace_root.lock().unwrap() = Some(target);
                     let (info, tree) = build_workspace_info(&state);
-                    let _ = request.respond(json_response(200, json!({ "info": info, "tree": tree }), origin_ref));
+                    let _ = request.respond(json_response(200, json!({ "info": info, "tree": tree })));
                 } else if path == "/api/workspace/file" && method == Method::Get {
                     let rel = query.get("path").cloned().unwrap_or_default();
                     let maybe_root = state.workspace_root.lock().unwrap().clone();
@@ -3289,7 +2283,6 @@ pub fn start_embedded_server() -> String {
                         let _ = request.respond(json_response(
                             400,
                             json!({ "error": "No project workspace folder is currently open." }),
-                            origin_ref,
                         ));
                         return;
                     };
@@ -3300,14 +2293,12 @@ pub fn start_embedded_server() -> String {
                             let _ = request.respond(json_response(
                                 200,
                                 json!({ "path": rel, "content": content, "size": size }),
-                                origin_ref,
                             ));
                         }
                         _ => {
                             let _ = request.respond(json_response(
                                 404,
                                 json!({ "error": format!("File not found: {rel}") }),
-                                origin_ref,
                             ));
                         }
                     }
@@ -3321,7 +2312,6 @@ pub fn start_embedded_server() -> String {
                         let _ = request.respond(json_response(
                             400,
                             json!({ "error": "Both path and content are required." }),
-                            origin_ref,
                         ));
                         return;
                     };
@@ -3330,7 +2320,6 @@ pub fn start_embedded_server() -> String {
                         let _ = request.respond(json_response(
                             400,
                             json!({ "error": "No project workspace folder is currently open." }),
-                            origin_ref,
                         ));
                         return;
                     };
@@ -3340,7 +2329,7 @@ pub fn start_embedded_server() -> String {
                                 let _ = fs::create_dir_all(parent);
                             }
                             if let Err(e) = fs::write(&full, content_str) {
-                                let _ = request.respond(json_response(400, json!({ "error": e.to_string() }), origin_ref));
+                                let _ = request.respond(json_response(400, json!({ "error": e.to_string() })));
                                 return;
                             }
                             let size = fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
@@ -3348,11 +2337,10 @@ pub fn start_embedded_server() -> String {
                             let _ = request.respond(json_response(
                                 200,
                                 json!({ "saved": { "path": rel, "size": size }, "tree": tree }),
-                                origin_ref,
                             ));
                         }
                         Err(e) => {
-                            let _ = request.respond(json_response(400, json!({ "error": e }), origin_ref));
+                            let _ = request.respond(json_response(400, json!({ "error": e })));
                         }
                     }
                 } else if path == "/api/workspace/file" && method == Method::Delete {
@@ -3362,7 +2350,6 @@ pub fn start_embedded_server() -> String {
                         let _ = request.respond(json_response(
                             400,
                             json!({ "error": "No project workspace folder is currently open." }),
-                            origin_ref,
                         ));
                         return;
                     };
@@ -3374,13 +2361,12 @@ pub fn start_embedded_server() -> String {
                                 fs::remove_file(&full)
                             };
                             let (_, tree) = build_workspace_info(&state);
-                            let _ = request.respond(json_response(200, json!({ "ok": true, "tree": tree }), origin_ref));
+                            let _ = request.respond(json_response(200, json!({ "ok": true, "tree": tree })));
                         }
                         _ => {
                             let _ = request.respond(json_response(
                                 400,
                                 json!({ "error": format!("Failed to delete: {rel}") }),
-                                origin_ref,
                             ));
                         }
                     }
@@ -3394,7 +2380,6 @@ pub fn start_embedded_server() -> String {
                         let _ = request.respond(json_response(
                             400,
                             json!({ "error": "Command cannot be empty." }),
-                            origin_ref,
                         ));
                         return;
                     }
@@ -3414,50 +2399,7 @@ pub fn start_embedded_server() -> String {
                             "durationMs": result.duration_ms,
                             "cwd": root.to_string_lossy()
                         }),
-                        origin_ref,
                     ));
-                } else if path == "/api/terminal/stream" && method == Method::Post {
-                    let command = body_json
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    if command.is_empty() {
-                        let _ = request.respond(json_response(
-                            400,
-                            json!({ "error": "Command cannot be empty." }),
-                            origin_ref,
-                        ));
-                        return;
-                    }
-                    let root = state
-                        .workspace_root
-                        .lock()
-                        .unwrap()
-                        .clone()
-                        .unwrap_or_else(default_fallback_dir);
-
-                    let (tx, rx) = mpsc::channel();
-                    let cancelled = Arc::new(AtomicBool::new(false));
-                    let stream_cancelled = Arc::clone(&cancelled);
-                    thread::spawn(move || {
-                        stream_terminal_command(&root, &command, 120, &tx, &stream_cancelled);
-                    });
-
-                    let mut headers = vec![
-                        Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream; charset=utf-8"[..]).unwrap(),
-                        Header::from_bytes(&b"Cache-Control"[..], &b"no-cache, no-transform"[..]).unwrap(),
-                        Header::from_bytes(&b"Connection"[..], &b"keep-alive"[..]).unwrap(),
-                    ];
-                    headers.extend(cors_headers(origin_ref));
-                    let reader = SseStreamReader {
-                        receiver: rx,
-                        current_buffer: io::Cursor::new(Vec::new()),
-                        cancelled,
-                    };
-                    let resp = Response::new(StatusCode(200), headers, reader, None, None);
-                    let _ = request.respond(resp);
                 } else if path == "/api/vector/stats" && method == Method::Get {
                     let model = query
                         .get("embeddingModel")
@@ -3476,7 +2418,7 @@ pub fn start_embedded_server() -> String {
                             db_path: ".forgecode/vectors.json".to_string(),
                         },
                     };
-                    let _ = request.respond(json_response(200, json!(stats), origin_ref));
+                    let _ = request.respond(json_response(200, json!(stats)));
                 } else if path == "/api/vector/index" && method == Method::Post {
                     let raw_url = body_json
                         .get("ollamaUrl")
@@ -3489,7 +2431,7 @@ pub fn start_embedded_server() -> String {
                     let clean_url = match validate_local_ollama_url(raw_url) {
                         Ok(u) => u,
                         Err(e) => {
-                            let _ = request.respond(json_response(400, json!({ "error": e }), origin_ref));
+                            let _ = request.respond(json_response(400, json!({ "error": e })));
                             return;
                         }
                     };
@@ -3498,16 +2440,15 @@ pub fn start_embedded_server() -> String {
                         let _ = request.respond(json_response(
                             400,
                             json!({ "error": "Open a project folder before indexing vectors." }),
-                            origin_ref,
                         ));
                         return;
                     };
                     match index_workspace_vectors(&root, &clean_url, model) {
                         Ok(stats) => {
-                            let _ = request.respond(json_response(200, json!(stats), origin_ref));
+                            let _ = request.respond(json_response(200, json!(stats)));
                         }
                         Err(e) => {
-                            let _ = request.respond(json_response(400, json!({ "error": e }), origin_ref));
+                            let _ = request.respond(json_response(400, json!({ "error": e })));
                         }
                     }
                 } else if path == "/api/vector/query" && method == Method::Post {
@@ -3543,7 +2484,6 @@ pub fn start_embedded_server() -> String {
                         let _ = request.respond(json_response(
                             200,
                             json!({ "hits": [], "stats": stats }),
-                            origin_ref,
                         ));
                         return;
                     };
@@ -3552,14 +2492,13 @@ pub fn start_embedded_server() -> String {
                         let _ = request.respond(json_response(
                             200,
                             json!({ "hits": [], "stats": stats }),
-                            origin_ref,
                         ));
                         return;
                     }
                     let clean_url = match validate_local_ollama_url(raw_url) {
                         Ok(u) => u,
                         Err(e) => {
-                            let _ = request.respond(json_response(400, json!({ "error": e }), origin_ref));
+                            let _ = request.respond(json_response(400, json!({ "error": e })));
                             return;
                         }
                     };
@@ -3567,7 +2506,6 @@ pub fn start_embedded_server() -> String {
                     let _ = request.respond(json_response(
                         200,
                         json!({ "hits": hits, "stats": stats }),
-                        origin_ref,
                     ));
                 } else if path == "/api/ollama/status" && method == Method::Get {
                     let raw_url = query
@@ -3575,7 +2513,7 @@ pub fn start_embedded_server() -> String {
                         .cloned()
                         .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
                     let status = check_ollama_status(&raw_url);
-                    let _ = request.respond(json_response(200, status, origin_ref));
+                    let _ = request.respond(json_response(200, status));
                 } else if path == "/api/ollama/warmup" && method == Method::Post {
                     let raw_url = body_json
                         .get("ollamaUrl")
@@ -3591,24 +2529,21 @@ pub fn start_embedded_server() -> String {
                         .unwrap_or(16384) as usize;
                     let sampling = parse_sampling_params(&body_json);
                     let result = warmup_ollama_model(raw_url, model, ctx_len, sampling);
-                    let _ = request.respond(json_response(200, result, origin_ref));
+                    let _ = request.respond(json_response(200, result));
                 } else if path == "/api/agent/stream" && method == Method::Post {
                     let (tx, rx) = mpsc::channel();
-                    let cancelled = Arc::new(AtomicBool::new(false));
-                    let stream_state = Arc::clone(&state);
-                    let stream_cancelled = Arc::clone(&cancelled);
-                    thread::spawn(move || run_agent_stream(stream_state, body_json, tx, stream_cancelled));
+                    let root_opt = state.workspace_root.lock().unwrap().clone();
+                    thread::spawn(move || run_agent_stream(root_opt, body_json, tx));
 
                     let mut headers = vec![
                         Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream; charset=utf-8"[..]).unwrap(),
                         Header::from_bytes(&b"Cache-Control"[..], &b"no-cache, no-transform"[..]).unwrap(),
                         Header::from_bytes(&b"Connection"[..], &b"keep-alive"[..]).unwrap(),
                     ];
-                    headers.extend(cors_headers(origin_ref));
+                    headers.extend(cors_headers());
                     let reader = SseStreamReader {
                         receiver: rx,
                         current_buffer: io::Cursor::new(Vec::new()),
-                        cancelled,
                     };
                     let resp = Response::new(StatusCode(200), headers, reader, None, None);
                     let _ = request.respond(resp);
@@ -3618,7 +2553,7 @@ pub fn start_embedded_server() -> String {
                         .cloned()
                         .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string());
                     let info = check_app_update(&repo);
-                    let _ = request.respond(json_response(200, info, origin_ref));
+                    let _ = request.respond(json_response(200, info));
                 } else if path == "/api/app/update-install" && method == Method::Post {
                     let url = body_json
                         .get("downloadUrl")
@@ -3626,10 +2561,10 @@ pub fn start_embedded_server() -> String {
                         .unwrap_or("");
                     match install_app_update(url) {
                         Ok(res) => {
-                            let _ = request.respond(json_response(200, res, origin_ref));
+                            let _ = request.respond(json_response(200, res));
                         }
                         Err(err) => {
-                            let _ = request.respond(json_response(400, json!({ "error": err }), origin_ref));
+                            let _ = request.respond(json_response(400, json!({ "error": err })));
                         }
                     }
                 } else if let Some(rel_raw) = path.strip_prefix("/api/preview/raw/") {
@@ -3667,7 +2602,7 @@ pub fn start_embedded_server() -> String {
                         }
                     }
                 } else {
-                    let _ = request.respond(json_response(404, json!({ "error": "Not found" }), origin_ref));
+                    let _ = request.respond(json_response(404, json!({ "error": "Not found" })));
                 }
             });
         }

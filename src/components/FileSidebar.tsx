@@ -8,18 +8,11 @@ import {
   Folder,
   FolderOpen,
   RefreshCw,
-  Replace,
   Search,
   Trash2,
 } from 'lucide-react';
 import { isTauriDesktop, pickNativeWorkspaceFolder } from '../lib/api';
-import type {
-  AppUpdateInfo,
-  FileNode,
-  VectorChunkHit,
-  VectorIndexStats,
-  WorkspaceSearchHit,
-} from '../types/ide';
+import type { AppUpdateInfo, FileNode, VectorChunkHit, VectorIndexStats } from '../types/ide';
 
 interface FileSidebarProps {
   workspaceName: string;
@@ -35,15 +28,6 @@ interface FileSidebarProps {
   onOpenWorkspacePath: (rootPath: string) => void;
   onIndexWorkspace: () => void;
   onSearchVectors: (query: string) => Promise<VectorChunkHit[]>;
-  onSearchWorkspace: (
-    query: string,
-    opts: { caseSensitive: boolean; useRegex: boolean },
-  ) => Promise<WorkspaceSearchHit[]>;
-  onReplaceWorkspace: (
-    query: string,
-    replacement: string,
-    opts: { caseSensitive: boolean; useRegex: boolean },
-  ) => Promise<{ filesChanged: number; replacements: number }>;
   onOpenFileAtLine: (path: string, line: number) => void;
   appVersion: string;
   updateInfo: AppUpdateInfo | null;
@@ -66,8 +50,6 @@ export function FileSidebar({
   onOpenWorkspacePath,
   onIndexWorkspace,
   onSearchVectors,
-  onSearchWorkspace,
-  onReplaceWorkspace,
   onOpenFileAtLine,
   appVersion,
   updateInfo,
@@ -75,26 +57,12 @@ export function FileSidebar({
   onCheckUpdates,
   onOpenUpdateModal,
 }: FileSidebarProps) {
-  const [sidebarTab, setSidebarTab] = useState<'files' | 'search' | 'vector'>('files');
+  const [sidebarTab, setSidebarTab] = useState<'files' | 'vector'>('files');
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [showFolderInput, setShowFolderInput] = useState(false);
   const [folderDraft, setFolderDraft] = useState(workspaceRoot);
   const [showNewFileInput, setShowNewFileInput] = useState(false);
   const [newFileDraft, setNewFileDraft] = useState('');
-
-  // Project-wide search & replace state
-  const [searchQuery, setSearchQuery] = useState('');
-  const [replaceText, setReplaceText] = useState('');
-  const [showReplaceBox, setShowReplaceBox] = useState(false);
-  const [caseSensitive, setCaseSensitive] = useState(false);
-  const [useRegex, setUseRegex] = useState(false);
-  const [searchingText, setSearchingText] = useState(false);
-  const [replacingText, setReplacingText] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
-  const [searchHits, setSearchHits] = useState<WorkspaceSearchHit[]>([]);
-  const [replaceNotice, setReplaceNotice] = useState<string | null>(null);
-
-  // Vector search state
   const [vectorQuery, setVectorQuery] = useState('');
   const [vectorHits, setVectorHits] = useState<VectorChunkHit[]>([]);
   const [searchingVec, setSearchingVec] = useState(false);
@@ -119,45 +87,6 @@ export function FileSidebar({
     onCreateFile(newFileDraft.trim());
     setNewFileDraft('');
     setShowNewFileInput(false);
-  };
-
-  const handleTextSearchSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!searchQuery.trim() || !hasWorkspace) return;
-    setSearchingText(true);
-    setSearchError(null);
-    setReplaceNotice(null);
-    try {
-      const hits = await onSearchWorkspace(searchQuery, { caseSensitive, useRegex });
-      setSearchHits(hits);
-    } catch (err) {
-      setSearchError(err instanceof Error ? err.message : 'Search failed');
-      setSearchHits([]);
-    } finally {
-      setSearchingText(false);
-    }
-  };
-
-  const handleReplaceAll = async () => {
-    if (!searchQuery.trim() || !hasWorkspace) return;
-    setReplacingText(true);
-    setSearchError(null);
-    setReplaceNotice(null);
-    try {
-      const result = await onReplaceWorkspace(searchQuery, replaceText, {
-        caseSensitive,
-        useRegex,
-      });
-      setReplaceNotice(
-        `Replaced ${result.replacements} match${result.replacements === 1 ? '' : 'es'} across ${result.filesChanged} file${result.filesChanged === 1 ? '' : 's'}.`,
-      );
-      const refreshed = await onSearchWorkspace(searchQuery, { caseSensitive, useRegex });
-      setSearchHits(refreshed);
-    } catch (err) {
-      setSearchError(err instanceof Error ? err.message : 'Replace failed');
-    } finally {
-      setReplacingText(false);
-    }
   };
 
   const handleVectorSearchSubmit = async (e: React.FormEvent) => {
@@ -253,8 +182,6 @@ export function FileSidebar({
     setShowFolderInput((v) => !v);
   };
 
-  const matchedFileCount = new Set(searchHits.map((h) => h.filePath)).size;
-
   return (
     <aside className="w-64 shrink-0 border-r border-[var(--fc-border)] bg-[var(--fc-surface)] flex flex-col min-h-0">
       <div className="p-3 border-b border-[var(--fc-border)] space-y-2.5">
@@ -292,7 +219,7 @@ export function FileSidebar({
               type="text"
               value={folderDraft}
               onChange={(e) => setFolderDraft(e.target.value)}
-              placeholder="/path/to/project or C:\Projects\my-app"
+              placeholder="C:\\Projects\\my-app"
               className="w-full px-2.5 py-1.5 text-xs font-mono rounded bg-[var(--fc-canvas)] border border-[var(--fc-border)] text-[var(--fc-text)] focus:outline-none focus:border-[var(--fc-accent)]"
             />
             <button
@@ -322,11 +249,11 @@ export function FileSidebar({
           </form>
         )}
 
-        <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[var(--fc-canvas)] border border-[var(--fc-border)]">
+        <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[var(--fc-canvas)] border border-[var(--fc-border)]">
           <button
             type="button"
             onClick={() => setSidebarTab('files')}
-            className={`py-1 px-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+            className={`py-1 px-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
               sidebarTab === 'files'
                 ? 'bg-[var(--fc-elevated)] text-[var(--fc-text)]'
                 : 'text-[var(--fc-muted)] hover:text-[var(--fc-text)]'
@@ -336,30 +263,19 @@ export function FileSidebar({
           </button>
           <button
             type="button"
-            onClick={() => setSidebarTab('search')}
-            className={`py-1 px-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-              sidebarTab === 'search'
-                ? 'bg-[var(--fc-elevated)] text-[var(--fc-text)]'
-                : 'text-[var(--fc-muted)] hover:text-[var(--fc-text)]'
-            }`}
-          >
-            Search
-          </button>
-          <button
-            type="button"
             onClick={() => setSidebarTab('vector')}
-            className={`py-1 px-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+            className={`py-1 px-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
               sidebarTab === 'vector'
                 ? 'bg-[var(--fc-elevated)] text-[var(--fc-text)]'
                 : 'text-[var(--fc-muted)] hover:text-[var(--fc-text)]'
             }`}
           >
-            RAG
+            Vector RAG
           </button>
         </div>
       </div>
 
-      {sidebarTab === 'files' && (
+      {sidebarTab === 'files' ? (
         <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
           {tree.length === 0 ? (
             <div className="p-4 text-center space-y-3">
@@ -383,130 +299,7 @@ export function FileSidebar({
             renderNodes(tree)
           )}
         </div>
-      )}
-
-      {sidebarTab === 'search' && (
-        <div className="flex-1 overflow-y-auto p-3 space-y-3">
-          <form onSubmit={handleTextSearchSubmit} className="space-y-1.5">
-            <div className="flex items-center gap-1">
-              <div className="relative flex-1 min-w-0">
-                <Search className="w-3.5 h-3.5 text-[var(--fc-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Find across files..."
-                  disabled={!hasWorkspace}
-                  className="w-full pl-8 pr-2 py-1.5 text-xs rounded bg-[var(--fc-canvas)] border border-[var(--fc-border)] text-[var(--fc-text)] focus:outline-none focus:border-[var(--fc-accent)] disabled:opacity-50"
-                />
-              </div>
-              <button
-                type="button"
-                onClick={() => setCaseSensitive((v) => !v)}
-                title="Match Case"
-                className={`px-1.5 py-1.5 text-[11px] font-mono rounded border transition-colors ${
-                  caseSensitive
-                    ? 'border-[var(--fc-accent)] text-[var(--fc-accent)] bg-[var(--fc-elevated)]'
-                    : 'border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)]'
-                }`}
-              >
-                Aa
-              </button>
-              <button
-                type="button"
-                onClick={() => setUseRegex((v) => !v)}
-                title="Use Regular Expression"
-                className={`px-1.5 py-1.5 text-[11px] font-mono rounded border transition-colors ${
-                  useRegex
-                    ? 'border-[var(--fc-accent)] text-[var(--fc-accent)] bg-[var(--fc-elevated)]'
-                    : 'border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)]'
-                }`}
-              >
-                .*
-              </button>
-            </div>
-
-            {showReplaceBox && (
-              <div className="flex items-center gap-1">
-                <input
-                  type="text"
-                  value={replaceText}
-                  onChange={(e) => setReplaceText(e.target.value)}
-                  placeholder="Replace with..."
-                  disabled={!hasWorkspace}
-                  className="flex-1 min-w-0 px-2.5 py-1.5 text-xs rounded bg-[var(--fc-canvas)] border border-[var(--fc-border)] text-[var(--fc-text)] focus:outline-none focus:border-[var(--fc-accent)]"
-                />
-                <button
-                  type="button"
-                  onClick={handleReplaceAll}
-                  disabled={!hasWorkspace || !searchQuery.trim() || replacingText}
-                  className="px-2 py-1.5 text-[11px] font-medium rounded border border-[var(--fc-border)] text-[var(--fc-text)] hover:border-[var(--fc-accent)] disabled:opacity-40 whitespace-nowrap shrink-0"
-                >
-                  {replacingText ? '...' : 'Replace All'}
-                </button>
-              </div>
-            )}
-
-            <div className="flex items-center gap-1.5">
-              <button
-                type="submit"
-                disabled={!hasWorkspace || !searchQuery.trim() || searchingText}
-                className="flex-1 py-1.5 px-3 text-xs font-medium rounded bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] disabled:opacity-40 transition-opacity whitespace-nowrap"
-              >
-                {searchingText ? 'Searching...' : 'Find All'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowReplaceBox((v) => !v)}
-                title="Toggle Replace"
-                className={`p-1.5 rounded border transition-colors ${
-                  showReplaceBox
-                    ? 'border-[var(--fc-accent)] text-[var(--fc-accent)] bg-[var(--fc-elevated)]'
-                    : 'border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)]'
-                }`}
-              >
-                <Replace className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </form>
-
-          {searchError && (
-            <p className="text-[11px] text-red-400 leading-relaxed">{searchError}</p>
-          )}
-          {replaceNotice && (
-            <p className="text-[11px] text-emerald-400 leading-relaxed">{replaceNotice}</p>
-          )}
-
-          {searchHits.length > 0 && (
-            <div className="text-[11px] font-mono tabular-nums text-[var(--fc-muted)]">
-              {searchHits.length} matches · {matchedFileCount} files
-            </div>
-          )}
-
-          <div className="space-y-1.5">
-            {searchHits.map((hit, idx) => (
-              <button
-                key={`${hit.filePath}:${hit.line}:${hit.column}:${idx}`}
-                type="button"
-                onClick={() => onOpenFileAtLine(hit.filePath, hit.line)}
-                className="w-full text-left p-2 rounded border border-[var(--fc-border)] bg-[var(--fc-canvas)] hover:border-[var(--fc-accent)] transition-colors space-y-1"
-              >
-                <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
-                  <span className="text-[var(--fc-text)] truncate">{hit.filePath}</span>
-                  <span className="text-[var(--fc-accent)] tabular-nums shrink-0">
-                    L{hit.line}
-                  </span>
-                </div>
-                <p className="text-[11px] font-mono text-[var(--fc-muted)] truncate">
-                  {hit.lineText}
-                </p>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {sidebarTab === 'vector' && (
+      ) : (
         <div className="flex-1 overflow-y-auto p-3 space-y-3">
           <div className="p-2.5 rounded-lg bg-[var(--fc-canvas)] border border-[var(--fc-border)] space-y-2">
             <div className="flex items-center justify-between text-xs">
