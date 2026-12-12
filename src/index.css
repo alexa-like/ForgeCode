@@ -2,22 +2,22 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --fc-canvas: #0A0B0E;
-  --fc-surface: #111318;
-  --fc-elevated: #171A21;
-  --fc-border: #242936;
+  --fc-canvas: #0B0D10;
+  --fc-surface: #12151B;
+  --fc-elevated: #181C24;
+  --fc-border: #222730;
   --fc-text: #F1F5F9;
-  --fc-muted: #8B95A7;
-  --fc-accent: #E5942A;
-  --fc-accent-fg: #0A0B0E;
+  --fc-muted: #8C96A6;
+  --fc-accent: #F8FAFC;
+  --fc-accent-fg: #0B0D10;
   --fc-success: #16A34A;
   --fc-warning: #D97706;
   --fc-danger: #DC2626;
-  --fc-syn-keyword: #F59E0B;
-  --fc-syn-string: #34D399;
-  --fc-syn-function: #60A5FA;
+  --fc-syn-keyword: #E2E8F0;
+  --fc-syn-string: #86EFAC;
+  --fc-syn-function: #93C5FD;
   --fc-syn-comment: #64748B;
-  --fc-syn-type: #FBBF24;
+  --fc-syn-type: #CBD5E1;
   --fc-editor-font-size: 13px;
 }
 
@@ -69,6 +69,39 @@
 
 *::-webkit-scrollbar-thumb:hover {
   background-color: var(--fc-muted);
+}
+
+@keyframes fc-step-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.fc-step-enter {
+  animation: fc-step-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.fc-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.fc-collapse[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.fc-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {

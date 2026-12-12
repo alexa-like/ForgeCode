@@ -25,6 +25,27 @@ import {
   validateLocalOllamaUrl,
   warmupOllamaModel,
 } from './server/agentService.js';
+import {
+  deleteWorkspaceSession,
+  getWorkspaceSession,
+  listWorkspaceSessions,
+  saveWorkspaceSession,
+} from './server/sessionService.js';
+import {
+  createDefaultPermissionRules,
+  normalizePermissionRules,
+} from './server/permissionService.js';
+import {
+  checkoutGitBranch,
+  commitGitChanges,
+  discardGitFile,
+  generateCommitMessageWithOllama,
+  getGitDiff,
+  getGitStatus,
+  initGitRepo,
+  stageGitFiles,
+  unstageGitFiles,
+} from './server/gitService.js';
 
 const PORT = 3000;
 
@@ -284,6 +305,169 @@ async function bootstrap() {
       res.json({ ...result, cwd });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Terminal execution failed' });
+    }
+  });
+
+  // Workspace session endpoints
+  app.get('/api/sessions', (_req, res) => {
+    try {
+      res.json({ sessions: listWorkspaceSessions() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list sessions' });
+    }
+  });
+
+  app.get('/api/sessions/:id', (req, res) => {
+    try {
+      const session = getWorkspaceSession(req.params.id);
+      if (!session) {
+        res.status(404).json({ error: 'Session not found.' });
+        return;
+      }
+      res.json({ session });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load session' });
+    }
+  });
+
+  app.post('/api/sessions', (req, res) => {
+    try {
+      const sessions = saveWorkspaceSession(req.body);
+      res.json({ sessions });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save session' });
+    }
+  });
+
+  app.delete('/api/sessions/:id', (req, res) => {
+    try {
+      const sessions = deleteWorkspaceSession(req.params.id);
+      res.json({ sessions });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete session' });
+    }
+  });
+
+  // Terminal permission rules endpoints (stored per workspace or default)
+  let runtimePermissionRules = createDefaultPermissionRules(true);
+
+  app.get('/api/permissions', (_req, res) => {
+    const root = getWorkspaceRoot();
+    if (root) {
+      const cfgPath = path.join(root, '.forgecode', 'permissions.json');
+      if (fs.existsSync(cfgPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+          runtimePermissionRules = normalizePermissionRules(parsed, true);
+        } catch {
+          // Keep current runtime rules
+        }
+      }
+    }
+    res.json({ rules: runtimePermissionRules });
+  });
+
+  app.post('/api/permissions', (req, res) => {
+    try {
+      runtimePermissionRules = normalizePermissionRules(req.body?.rules ?? req.body, true);
+      const root = getWorkspaceRoot();
+      if (root) {
+        const cfgPath = path.join(root, '.forgecode', 'permissions.json');
+        fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+        fs.writeFileSync(cfgPath, JSON.stringify(runtimePermissionRules, null, 2), 'utf-8');
+      }
+      res.json({ rules: runtimePermissionRules });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update permissions' });
+    }
+  });
+
+  // Git endpoints for GitPane inside Workbench Drawer
+  app.get('/api/git/status', async (_req, res) => {
+    try {
+      res.json(await getGitStatus());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to read Git status' });
+    }
+  });
+
+  app.post('/api/git/init', async (_req, res) => {
+    try {
+      res.json(await initGitRepo());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to initialize Git repository' });
+    }
+  });
+
+  app.get('/api/git/diff', async (req, res) => {
+    try {
+      const relPath = typeof req.query.path === 'string' ? req.query.path : undefined;
+      const staged = req.query.staged === 'true';
+      const diff = await getGitDiff(relPath, staged);
+      res.json({ diff });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to read diff' });
+    }
+  });
+
+  app.post('/api/git/stage', async (req, res) => {
+    try {
+      const paths = Array.isArray(req.body?.paths) ? req.body.paths : undefined;
+      res.json(await stageGitFiles(paths));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to stage files' });
+    }
+  });
+
+  app.post('/api/git/unstage', async (req, res) => {
+    try {
+      const paths = Array.isArray(req.body?.paths) ? req.body.paths : undefined;
+      res.json(await unstageGitFiles(paths));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to unstage files' });
+    }
+  });
+
+  app.post('/api/git/discard', async (req, res) => {
+    try {
+      const relPath = String(req.body?.path || '');
+      const untracked = Boolean(req.body?.untracked);
+      const status = await discardGitFile(relPath, untracked);
+      res.json({ status });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to discard changes' });
+    }
+  });
+
+  app.post('/api/git/checkout', async (req, res) => {
+    try {
+      const branch = String(req.body?.branch || '');
+      const create = Boolean(req.body?.create);
+      const status = await checkoutGitBranch(branch, create);
+      res.json({ status });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to checkout branch' });
+    }
+  });
+
+  app.post('/api/git/commit', async (req, res) => {
+    try {
+      const message = String(req.body?.message || '');
+      const result = await commitGitChanges(message);
+      res.json(result.status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to commit changes' });
+    }
+  });
+
+  app.post('/api/git/generate-commit-msg', async (req, res) => {
+    try {
+      const ollamaUrl = validateLocalOllamaUrl(String(req.body?.ollamaUrl || 'http://127.0.0.1:11434'));
+      const model = String(req.body?.model || 'qwen3-coder');
+      const message = await generateCommitMessageWithOllama(ollamaUrl, model);
+      res.json({ message });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to generate commit message' });
     }
   });
 

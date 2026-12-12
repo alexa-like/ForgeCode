@@ -1,18 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, Palette, X } from 'lucide-react';
+import {
+  Download,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  X,
+} from 'lucide-react';
 import { apiFetch, initApiBridge } from './lib/api';
 import { AgentPanel } from './components/AgentPanel';
-import { CodeEditorPane } from './components/CodeEditorPane';
-import { DiffReviewerPane } from './components/DiffReviewerPane';
-import { FileSidebar } from './components/FileSidebar';
-import { LivePreviewPane } from './components/LivePreviewPane';
-import { TerminalPane } from './components/TerminalPane';
-import { ThemeCustomizerDrawer } from './components/ThemeCustomizerDrawer';
-import { VectorIndexPane } from './components/VectorIndexPane';
+import { RecentChatsSidebar } from './components/RecentChatsSidebar';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+import { WorkbenchDrawer, type WorkbenchTab } from './components/WorkbenchDrawer';
 import { applyThemeToRoot, BUILTIN_THEME_PRESETS } from './themes/presets';
 import type {
   AgentMessage,
   AppUpdateInfo,
+  ChatSessionRecord,
+  ChatSessionSummary,
   DiffProposal,
   FileNode,
   OllamaSamplingConfig,
@@ -27,12 +31,11 @@ import type {
   WorkspaceInfo,
 } from './types/ide';
 
-type CenterView = 'editor' | 'diffs' | 'terminal' | 'preview' | 'vector';
-
 const STORAGE_THEME_KEY = 'forgecode-active-theme';
 const STORAGE_CUSTOM_THEMES_KEY = 'forgecode-custom-themes';
 const STORAGE_AGENT_SETTINGS_KEY = 'forgecode-agent-settings';
 const STORAGE_LAST_WORKSPACE_KEY = 'forgecode-last-workspace';
+const STORAGE_LOCAL_SESSIONS_KEY = 'forgecode-local-sessions';
 
 const DEFAULT_SAMPLING: OllamaSamplingConfig = {
   temperature: 0.2,
@@ -46,6 +49,9 @@ interface SavedAgentSettings {
   embeddingModel: string;
   contextLength: number;
   sampling: OllamaSamplingConfig;
+  autoApplyEdits: boolean;
+  autoRunTerminal: boolean;
+  useVectorRag: boolean;
 }
 
 function loadSavedAgentSettings(): SavedAgentSettings {
@@ -55,19 +61,35 @@ function loadSavedAgentSettings(): SavedAgentSettings {
     embeddingModel: 'nomic-embed-text',
     contextLength: 16384,
     sampling: DEFAULT_SAMPLING,
+    autoApplyEdits: true,
+    autoRunTerminal: true,
+    useVectorRag: true,
   };
   try {
     const raw = localStorage.getItem(STORAGE_AGENT_SETTINGS_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<SavedAgentSettings>;
     return {
-      ollamaUrl: typeof parsed.ollamaUrl === 'string' && parsed.ollamaUrl.trim() ? parsed.ollamaUrl : defaults.ollamaUrl,
-      selectedModel: typeof parsed.selectedModel === 'string' && parsed.selectedModel.trim() ? parsed.selectedModel : defaults.selectedModel,
-      embeddingModel: typeof parsed.embeddingModel === 'string' && parsed.embeddingModel.trim() ? parsed.embeddingModel : defaults.embeddingModel,
-      contextLength: typeof parsed.contextLength === 'number' && Number.isFinite(parsed.contextLength) ? parsed.contextLength : defaults.contextLength,
+      ollamaUrl:
+        typeof parsed.ollamaUrl === 'string' && parsed.ollamaUrl.trim()
+          ? parsed.ollamaUrl
+          : defaults.ollamaUrl,
+      selectedModel:
+        typeof parsed.selectedModel === 'string' && parsed.selectedModel.trim()
+          ? parsed.selectedModel
+          : defaults.selectedModel,
+      embeddingModel:
+        typeof parsed.embeddingModel === 'string' && parsed.embeddingModel.trim()
+          ? parsed.embeddingModel
+          : defaults.embeddingModel,
+      contextLength:
+        typeof parsed.contextLength === 'number' && Number.isFinite(parsed.contextLength)
+          ? parsed.contextLength
+          : defaults.contextLength,
       sampling: {
         temperature:
-          typeof parsed.sampling?.temperature === 'number' && Number.isFinite(parsed.sampling.temperature)
+          typeof parsed.sampling?.temperature === 'number' &&
+          Number.isFinite(parsed.sampling.temperature)
             ? parsed.sampling.temperature
             : DEFAULT_SAMPLING.temperature,
         topP:
@@ -75,10 +97,16 @@ function loadSavedAgentSettings(): SavedAgentSettings {
             ? parsed.sampling.topP
             : DEFAULT_SAMPLING.topP,
         repeatPenalty:
-          typeof parsed.sampling?.repeatPenalty === 'number' && Number.isFinite(parsed.sampling.repeatPenalty)
+          typeof parsed.sampling?.repeatPenalty === 'number' &&
+          Number.isFinite(parsed.sampling.repeatPenalty)
             ? parsed.sampling.repeatPenalty
             : DEFAULT_SAMPLING.repeatPenalty,
       },
+      autoApplyEdits:
+        typeof parsed.autoApplyEdits === 'boolean' ? parsed.autoApplyEdits : true,
+      autoRunTerminal:
+        typeof parsed.autoRunTerminal === 'boolean' ? parsed.autoRunTerminal : true,
+      useVectorRag: typeof parsed.useVectorRag === 'boolean' ? parsed.useVectorRag : true,
     };
   } catch {
     return defaults;
@@ -108,9 +136,33 @@ function loadCustomThemes(): ThemePreset[] {
       if (Array.isArray(parsed)) return parsed;
     }
   } catch {
-    // Ignore parse error
+    // Ignore
   }
   return [];
+}
+
+function loadLocalSessions(): ChatSessionRecord[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_LOCAL_SESSIONS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as ChatSessionRecord[];
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // Ignore
+  }
+  return [];
+}
+
+function saveLocalSessions(records: ChatSessionRecord[]): void {
+  try {
+    const trimmed = [...records]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 30);
+    localStorage.setItem(STORAGE_LOCAL_SESSIONS_KEY, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 function detectLanguage(filePath: string): string {
@@ -118,9 +170,38 @@ function detectLanguage(filePath: string): string {
   return ext || 'text';
 }
 
+function deriveSessionTitle(msgs: AgentMessage[]): string {
+  const firstUser = msgs.find((m) => m.role === 'user' && m.content.trim());
+  if (!firstUser) return 'New thread';
+  const line = firstUser.content.trim().split(/\r?\n/)[0] || '';
+  return line.length > 48 ? `${line.slice(0, 48)}...` : line;
+}
+
 export default function App() {
   const [savedAgent] = useState<SavedAgentSettings>(loadSavedAgentSettings);
-  const [centerView, setCenterView] = useState<CenterView>('editor');
+
+  // Shell layout state
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [drawerTab, setDrawerTab] = useState<WorkbenchTab>('editor');
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('models');
+
+  // Session state
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => `sess-${Date.now()}`);
+  const [activeSessionCreatedAt, setActiveSessionCreatedAt] = useState<number>(() => Date.now());
+  const [activeSessionTitle, setActiveSessionTitle] = useState<string>('New thread');
+  const [sessionSummaries, setSessionSummaries] = useState<ChatSessionSummary[]>(() =>
+    loadLocalSessions().map((s) => ({
+      id: s.id,
+      title: s.title,
+      createdAt: s.createdAt,
+      updatedAt: s.updatedAt,
+      messageCount: s.messages.length,
+    })),
+  );
+
+  // Workspace & files
   const [workspaceInfo, setWorkspaceInfo] = useState<WorkspaceInfo>({
     rootPath: '',
     name: 'No Project Open',
@@ -133,10 +214,10 @@ export default function App() {
   const [openTabs, setOpenTabs] = useState<OpenTab[]>([]);
   const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
   const [highlightLine, setHighlightLine] = useState<number | null>(null);
-
   const [diffProposals, setDiffProposals] = useState<DiffProposal[]>([]);
   const [previewRevision, setPreviewRevision] = useState<number>(1);
 
+  // Ollama & Agent runtime
   const [ollamaUrl, setOllamaUrl] = useState<string>(savedAgent.ollamaUrl);
   const [selectedModel, setSelectedModel] = useState<string>(savedAgent.selectedModel);
   const [embeddingModel, setEmbeddingModel] = useState<string>(savedAgent.embeddingModel);
@@ -159,9 +240,9 @@ export default function App() {
   });
   const [isIndexing, setIsIndexing] = useState<boolean>(false);
 
-  const [useVectorRag, setUseVectorRag] = useState<boolean>(true);
-  const [autoApplyEdits, setAutoApplyEdits] = useState<boolean>(true);
-  const [autoRunTerminal, setAutoRunTerminal] = useState<boolean>(true);
+  const [useVectorRag, setUseVectorRag] = useState<boolean>(savedAgent.useVectorRag);
+  const [autoApplyEdits, setAutoApplyEdits] = useState<boolean>(savedAgent.autoApplyEdits);
+  const [autoRunTerminal, setAutoRunTerminal] = useState<boolean>(savedAgent.autoRunTerminal);
   const [contextLength, setContextLength] = useState<number>(savedAgent.contextLength);
   const [sampling, setSampling] = useState<OllamaSamplingConfig>(savedAgent.sampling);
   const [isWarmingModel, setIsWarmingModel] = useState<boolean>(false);
@@ -171,6 +252,7 @@ export default function App() {
   const [isRunningCommand, setIsRunningCommand] = useState<boolean>(false);
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
+
   const streamAbortRef = useRef<AbortController | null>(null);
   const pendingDeltaRef = useRef<string>('');
   const pendingMsgIdRef = useRef<string | null>(null);
@@ -181,15 +263,14 @@ export default function App() {
     chars: 0,
   });
 
+  // App Updates & Appearance
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState<boolean>(false);
   const [isInstallingUpdate, setIsInstallingUpdate] = useState<boolean>(false);
   const [updatePromptDismissed, setUpdatePromptDismissed] = useState<boolean>(false);
-  const [showUpdateModal, setShowUpdateModal] = useState<boolean>(false);
 
   const [activeTheme, setActiveTheme] = useState<ThemePreset>(loadSavedTheme);
   const [customThemes, setCustomThemes] = useState<ThemePreset[]>(loadCustomThemes);
-  const [themeDrawerOpen, setThemeDrawerOpen] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -197,6 +278,16 @@ export default function App() {
     setTimeout(() => {
       setToastMessage((curr) => (curr === msg ? null : curr));
     }, 3200);
+  }, []);
+
+  const openWorkbenchTab = useCallback((tab: WorkbenchTab) => {
+    setDrawerTab(tab);
+    setDrawerOpen(true);
+  }, []);
+
+  const openSettings = useCallback((tab: SettingsTab = 'models') => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
   }, []);
 
   const flushPendingDeltas = useCallback(() => {
@@ -244,7 +335,7 @@ export default function App() {
     try {
       localStorage.setItem(STORAGE_THEME_KEY, JSON.stringify(activeTheme));
     } catch {
-      // Ignore storage quota issues
+      // Ignore
     }
   }, [activeTheme]);
 
@@ -256,47 +347,257 @@ export default function App() {
         embeddingModel,
         contextLength,
         sampling,
+        autoApplyEdits,
+        autoRunTerminal,
+        useVectorRag,
       };
       localStorage.setItem(STORAGE_AGENT_SETTINGS_KEY, JSON.stringify(payload));
     } catch {
-      // Ignore storage quota issues
+      // Ignore
     }
-  }, [ollamaUrl, selectedModel, embeddingModel, contextLength, sampling]);
+  }, [
+    ollamaUrl,
+    selectedModel,
+    embeddingModel,
+    contextLength,
+    sampling,
+    autoApplyEdits,
+    autoRunTerminal,
+    useVectorRag,
+  ]);
 
-  const openFile = useCallback(async (relPath: string, targetLine?: number) => {
-    setHighlightLine(targetLine ?? null);
-    setCenterView('editor');
+  // Persist current chat session to localStorage + workspace backend when non-empty
+  const persistSession = useCallback(
+    async (
+      id: string,
+      title: string,
+      createdAt: number,
+      msgs: AgentMessage[],
+      proposals: TerminalCommandProposal[],
+      hasWs: boolean,
+    ) => {
+      if (msgs.length === 0) return;
+      const effectiveTitle = title === 'New thread' ? deriveSessionTitle(msgs) : title;
+      const record: ChatSessionRecord = {
+        id,
+        title: effectiveTitle,
+        createdAt,
+        updatedAt: Date.now(),
+        messages: msgs,
+        terminalProposals: proposals,
+      };
 
-    const existing = openTabs.find((t) => t.path === relPath);
-    if (existing) {
-      setActiveTabPath(relPath);
+      const existingLocal = loadLocalSessions().filter((s) => s.id !== id);
+      const nextLocal = [record, ...existingLocal];
+      saveLocalSessions(nextLocal);
+      setSessionSummaries(
+        nextLocal.map((s) => ({
+          id: s.id,
+          title: s.title,
+          createdAt: s.createdAt,
+          updatedAt: s.updatedAt,
+          messageCount: s.messages.length,
+        })),
+      );
+
+      if (hasWs) {
+        try {
+          const res = await apiFetch('/api/sessions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(record),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { sessions?: ChatSessionSummary[] };
+            if (Array.isArray(data.sessions) && data.sessions.length > 0) {
+              setSessionSummaries(data.sessions);
+            }
+          }
+        } catch {
+          // Keep local copy
+        }
+      }
+    },
+    [],
+  );
+
+  // Sync active session whenever streaming finishes or messages update while idle
+  useEffect(() => {
+    if (!isStreaming && messages.length > 0) {
+      const nextTitle =
+        activeSessionTitle === 'New thread'
+          ? deriveSessionTitle(messages)
+          : activeSessionTitle;
+      if (nextTitle !== activeSessionTitle) {
+        setActiveSessionTitle(nextTitle);
+      }
+      void persistSession(
+        activeSessionId,
+        nextTitle,
+        activeSessionCreatedAt,
+        messages,
+        terminalProposals,
+        workspaceInfo.hasWorkspace,
+      );
+    }
+  }, [
+    isStreaming,
+    messages,
+    activeSessionId,
+    activeSessionTitle,
+    activeSessionCreatedAt,
+    terminalProposals,
+    workspaceInfo.hasWorkspace,
+    persistSession,
+  ]);
+
+  const loadWorkspaceSessions = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/sessions');
+      if (res.ok) {
+        const data = (await res.json()) as { sessions?: ChatSessionSummary[] };
+        if (Array.isArray(data.sessions) && data.sessions.length > 0) {
+          setSessionSummaries(data.sessions);
+        }
+      }
+    } catch {
+      // Fallback to localStorage sessions
+    }
+  }, []);
+
+  const handleNewChat = () => {
+    if (isStreaming) {
+      handleStopStream();
+    }
+    const nextId = `sess-${Date.now()}`;
+    setActiveSessionId(nextId);
+    setActiveSessionCreatedAt(Date.now());
+    setActiveSessionTitle('New thread');
+    setMessages([]);
+    setDiffProposals([]);
+    setTerminalProposals([]);
+  };
+
+  const handleSelectSession = async (sessionId: string) => {
+    if (sessionId === activeSessionId) return;
+    if (isStreaming) {
+      handleStopStream();
+    }
+    let loaded: ChatSessionRecord | null = null;
+    if (workspaceInfo.hasWorkspace) {
+      try {
+        const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+        if (res.ok) {
+          const data = (await res.json()) as { session?: ChatSessionRecord };
+          loaded = data.session || null;
+        }
+      } catch {
+        // Fallback to local
+      }
+    }
+    if (!loaded) {
+      loaded = loadLocalSessions().find((s) => s.id === sessionId) || null;
+    }
+    if (!loaded) {
+      showToast('Session record not found.');
       return;
     }
+    setActiveSessionId(loaded.id);
+    setActiveSessionCreatedAt(loaded.createdAt);
+    setActiveSessionTitle(loaded.title);
+    setMessages(loaded.messages || []);
+    setTerminalProposals(loaded.terminalProposals || []);
+    setDiffProposals([]);
+  };
 
-    try {
-      const res = await apiFetch(`/api/workspace/file?path=${encodeURIComponent(relPath)}`);
-      if (!res.ok) {
-        const err = (await res.json()) as { error?: string };
-        showToast(err.error || `Unable to open ${relPath}`);
+  const handleRenameSession = async (sessionId: string, nextTitle: string) => {
+    const clean = nextTitle.trim();
+    if (!clean) return;
+    if (sessionId === activeSessionId) {
+      setActiveSessionTitle(clean);
+    }
+    const localList = loadLocalSessions();
+    const updatedLocal = localList.map((s) =>
+      s.id === sessionId ? { ...s, title: clean, updatedAt: Date.now() } : s,
+    );
+    saveLocalSessions(updatedLocal);
+    setSessionSummaries((prev) =>
+      prev.map((s) => (s.id === sessionId ? { ...s, title: clean } : s)),
+    );
+
+    if (workspaceInfo.hasWorkspace) {
+      try {
+        const target = updatedLocal.find((s) => s.id === sessionId);
+        if (target) {
+          await apiFetch('/api/sessions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(target),
+          });
+        }
+      } catch {
+        // Keep local rename
+      }
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    const updatedLocal = loadLocalSessions().filter((s) => s.id !== sessionId);
+    saveLocalSessions(updatedLocal);
+    setSessionSummaries((prev) => prev.filter((s) => s.id !== sessionId));
+
+    if (workspaceInfo.hasWorkspace) {
+      try {
+        await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+          method: 'DELETE',
+        });
+      } catch {
+        // Ignore
+      }
+    }
+
+    if (sessionId === activeSessionId) {
+      handleNewChat();
+    }
+  };
+
+  const openFile = useCallback(
+    async (relPath: string, targetLine?: number) => {
+      setHighlightLine(targetLine ?? null);
+      openWorkbenchTab('editor');
+
+      const existing = openTabs.find((t) => t.path === relPath);
+      if (existing) {
+        setActiveTabPath(relPath);
         return;
       }
-      const data = (await res.json()) as { path: string; content: string };
-      const name = relPath.split('/').pop() || relPath;
-      setOpenTabs((prev) => [
-        ...prev,
-        {
-          path: relPath,
-          name,
-          content: data.content,
-          savedContent: data.content,
-          language: detectLanguage(relPath),
-        },
-      ]);
-      setActiveTabPath(relPath);
-    } catch {
-      showToast(`Failed to read ${relPath}`);
-    }
-  }, [openTabs, showToast]);
+
+      try {
+        const res = await apiFetch(`/api/workspace/file?path=${encodeURIComponent(relPath)}`);
+        if (!res.ok) {
+          const err = (await res.json()) as { error?: string };
+          showToast(err.error || `Unable to open ${relPath}`);
+          return;
+        }
+        const data = (await res.json()) as { path: string; content: string };
+        const name = relPath.split('/').pop() || relPath;
+        setOpenTabs((prev) => [
+          ...prev,
+          {
+            path: relPath,
+            name,
+            content: data.content,
+            savedContent: data.content,
+            language: detectLanguage(relPath),
+          },
+        ]);
+        setActiveTabPath(relPath);
+      } catch {
+        showToast(`Failed to read ${relPath}`);
+      }
+    },
+    [openTabs, showToast, openWorkbenchTab],
+  );
 
   const warmupOllama = useCallback(
     async (
@@ -335,28 +636,31 @@ export default function App() {
     [sampling],
   );
 
-  const refreshOllama = useCallback(async (urlToCheck = ollamaUrl) => {
-    try {
-      const res = await apiFetch(`/api/ollama/status?url=${encodeURIComponent(urlToCheck)}`);
-      if (!res.ok) return;
-      const status = (await res.json()) as OllamaStatus;
-      setOllamaStatus(status);
-      if (status.connected && status.models.length > 0) {
-        const targetModel = status.models.some((m) => m.name === selectedModel)
-          ? selectedModel
-          : status.models[0].name;
-        setSelectedModel(targetModel);
-        warmupOllama(status.baseUrl || urlToCheck, targetModel, contextLength);
+  const refreshOllama = useCallback(
+    async (urlToCheck = ollamaUrl) => {
+      try {
+        const res = await apiFetch(`/api/ollama/status?url=${encodeURIComponent(urlToCheck)}`);
+        if (!res.ok) return;
+        const status = (await res.json()) as OllamaStatus;
+        setOllamaStatus(status);
+        if (status.connected && status.models.length > 0) {
+          const targetModel = status.models.some((m) => m.name === selectedModel)
+            ? selectedModel
+            : status.models[0].name;
+          setSelectedModel(targetModel);
+          warmupOllama(status.baseUrl || urlToCheck, targetModel, contextLength);
+        }
+        if (status.embeddingModels.length > 0) {
+          setEmbeddingModel((curr) =>
+            status.embeddingModels.includes(curr) ? curr : status.embeddingModels[0],
+          );
+        }
+      } catch {
+        // Keep disconnected status
       }
-      if (status.embeddingModels.length > 0) {
-        setEmbeddingModel((curr) =>
-          status.embeddingModels.includes(curr) ? curr : status.embeddingModels[0],
-        );
-      }
-    } catch {
-      // Keep disconnected status
-    }
-  }, [ollamaUrl, selectedModel, contextLength, warmupOllama]);
+    },
+    [ollamaUrl, selectedModel, contextLength, warmupOllama],
+  );
 
   const refreshVectorStats = useCallback(async () => {
     try {
@@ -372,61 +676,53 @@ export default function App() {
     }
   }, [embeddingModel]);
 
-  const loadWorkspace = useCallback(async (restoreSaved = false) => {
-    try {
-      const res = await apiFetch('/api/workspace');
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        info: WorkspaceInfo;
-        tree: FileNode[];
-      };
+  const loadWorkspace = useCallback(
+    async (restoreSaved = false) => {
+      try {
+        const res = await apiFetch('/api/workspace');
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          info: WorkspaceInfo;
+          tree: FileNode[];
+        };
 
-      if (!data.info.hasWorkspace && restoreSaved) {
-        try {
-          const lastPath = localStorage.getItem(STORAGE_LAST_WORKSPACE_KEY);
-          if (lastPath) {
-            const reopenRes = await apiFetch('/api/workspace/open', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ rootPath: lastPath }),
-            });
-            if (reopenRes.ok) {
-              const reopened = (await reopenRes.json()) as {
-                info: WorkspaceInfo;
-                tree: FileNode[];
-              };
-              setWorkspaceInfo(reopened.info);
-              setFileTree(reopened.tree);
-              const firstFile =
-                reopened.info.previewEntry ||
-                reopened.tree.find((n) => n.type === 'file')?.path ||
-                null;
-              if (firstFile && openTabs.length === 0) {
-                await openFile(firstFile);
+        if (!data.info.hasWorkspace && restoreSaved) {
+          try {
+            const lastPath = localStorage.getItem(STORAGE_LAST_WORKSPACE_KEY);
+            if (lastPath) {
+              const reopenRes = await apiFetch('/api/workspace/open', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ rootPath: lastPath }),
+              });
+              if (reopenRes.ok) {
+                const reopened = (await reopenRes.json()) as {
+                  info: WorkspaceInfo;
+                  tree: FileNode[];
+                };
+                setWorkspaceInfo(reopened.info);
+                setFileTree(reopened.tree);
+                void loadWorkspaceSessions();
+                return;
               }
-              return;
+              localStorage.removeItem(STORAGE_LAST_WORKSPACE_KEY);
             }
-            localStorage.removeItem(STORAGE_LAST_WORKSPACE_KEY);
+          } catch {
+            // Continue with empty state
           }
-        } catch {
-          // Continue with empty workspace state
         }
-      }
 
-      setWorkspaceInfo(data.info);
-      setFileTree(data.tree);
-
-      const firstFile =
-        data.info.previewEntry ||
-        data.tree.find((n) => n.type === 'file')?.path ||
-        null;
-      if (firstFile && openTabs.length === 0) {
-        await openFile(firstFile);
+        setWorkspaceInfo(data.info);
+        setFileTree(data.tree);
+        if (data.info.hasWorkspace) {
+          void loadWorkspaceSessions();
+        }
+      } catch {
+        showToast('Failed to load workspace metadata.');
       }
-    } catch {
-      showToast('Failed to load workspace metadata.');
-    }
-  }, [openFile, openTabs.length, showToast]);
+    },
+    [showToast, loadWorkspaceSessions],
+  );
 
   const checkForUpdates = useCallback(
     async (silent = false) => {
@@ -441,7 +737,7 @@ export default function App() {
         setUpdateInfo(data);
         if (data.updateAvailable) {
           setUpdatePromptDismissed(false);
-          if (!silent) setShowUpdateModal(true);
+          if (!silent) openSettings('workspace');
         } else if (!silent) {
           showToast(
             data.error
@@ -455,13 +751,13 @@ export default function App() {
         setIsCheckingUpdates(false);
       }
     },
-    [showToast],
+    [showToast, openSettings],
   );
 
   const handleInstallAppUpdate = async () => {
     if (!updateInfo?.downloadUrl || isInstallingUpdate) return;
     if (!updateInfo.isDesktop) {
-      setShowUpdateModal(true);
+      openSettings('workspace');
       return;
     }
     setIsInstallingUpdate(true);
@@ -519,9 +815,10 @@ export default function App() {
       try {
         localStorage.setItem(STORAGE_LAST_WORKSPACE_KEY, data.info.rootPath);
       } catch {
-        // Ignore storage quota issues
+        // Ignore
       }
       await refreshVectorStats();
+      await loadWorkspaceSessions();
       showToast(`Opened workspace: ${data.info.name}`);
     } catch {
       showToast('Error opening workspace path.');
@@ -930,7 +1227,7 @@ export default function App() {
               }
               if (tree) setFileTree(tree);
               setPreviewRevision((r) => r + 1);
-              showToast(`Agent created & opened project: ${info?.name || 'Workspace'}`);
+              showToast(`Workspace ready: ${info?.name || 'Project'}`);
             } else if (ev.type === 'terminal_proposal' && ev.proposal) {
               const tProposal = ev.proposal as TerminalCommandProposal;
               setTerminalProposals((prev) => [tProposal, ...prev]);
@@ -974,7 +1271,7 @@ export default function App() {
               );
             }
           } catch {
-            // Skip malformed event frames
+            // Skip malformed frames
           }
         }
       }
@@ -1039,37 +1336,43 @@ export default function App() {
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[var(--fc-canvas)] text-[var(--fc-text)]">
       {/* Three-Zone Top Bar */}
-      <header className="h-14 shrink-0 px-5 border-b border-[var(--fc-border)] bg-[var(--fc-surface)] flex items-center justify-between gap-8">
-        <span className="font-display text-base font-bold tracking-tight text-[var(--fc-text)] whitespace-nowrap shrink-0">
-          ForgeCode Local
-        </span>
+      <header className="h-12 shrink-0 px-4 border-b border-[var(--fc-border)] bg-[var(--fc-surface)] flex items-center justify-between gap-8">
+        <div className="flex items-center gap-3 min-w-0">
+          {!sidebarOpen && (
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              title="Open Recent Chats sidebar"
+              aria-label="Open Recent Chats sidebar"
+              className="p-1.5 rounded-md border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] transition-colors shrink-0"
+            >
+              <PanelLeftOpen className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <span className="font-display text-sm font-bold tracking-tight text-[var(--fc-text)] whitespace-nowrap shrink-0">
+            ForgeCode
+          </span>
+        </div>
 
-        <nav className="flex items-center gap-6 text-sm font-medium">
+        <nav className="hidden sm:flex items-center gap-6 text-xs font-medium">
           {(
             [
-              { id: 'editor', label: 'Code Editor' },
-              {
-                id: 'diffs',
-                label: pendingDiffCount > 0 ? `Diff Review (${pendingDiffCount})` : 'Diff Review',
-              },
+              { id: 'files', label: 'Files' },
+              { id: 'editor', label: 'Editor' },
+              { id: 'preview', label: 'Preview' },
               {
                 id: 'terminal',
-                label:
-                  pendingTerminalCount > 0
-                    ? `PC Terminal (${pendingTerminalCount})`
-                    : 'PC Terminal',
+                label: pendingTerminalCount > 0 ? `Terminal (${pendingTerminalCount})` : 'Terminal',
               },
-              { id: 'preview', label: 'Live Preview' },
-              { id: 'vector', label: 'Vector Index' },
-            ] as Array<{ id: CenterView; label: string }>
+            ] as Array<{ id: WorkbenchTab; label: string }>
           ).map((item) => {
-            const active = centerView === item.id;
+            const active = drawerOpen && drawerTab === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setCenterView(item.id)}
-                className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+                onClick={() => openWorkbenchTab(item.id)}
+                className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b ${
                   active
                     ? 'border-[var(--fc-accent)] text-[var(--fc-text)]'
                     : 'border-transparent text-[var(--fc-muted)] hover:text-[var(--fc-text)]'
@@ -1083,53 +1386,42 @@ export default function App() {
 
         <button
           type="button"
-          onClick={() => setThemeDrawerOpen(true)}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+          onClick={() => setDrawerOpen((v) => !v)}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--fc-border)] bg-[var(--fc-canvas)] text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] transition-colors whitespace-nowrap shrink-0"
         >
-          <Palette className="w-3.5 h-3.5" />
-          Theme Studio
+          {drawerOpen ? (
+            <PanelRightClose className="w-3.5 h-3.5 text-[var(--fc-muted)]" />
+          ) : (
+            <PanelRightOpen className="w-3.5 h-3.5 text-[var(--fc-muted)]" />
+          )}
+          <span>{drawerOpen ? 'Hide Workbench' : 'Open Workbench'}</span>
         </button>
       </header>
 
       {/* Non-blocking GitHub Release Update Prompt */}
       {updateInfo?.updateAvailable && !updatePromptDismissed && (
-        <div className="shrink-0 px-5 py-2 border-b border-[var(--fc-border)] bg-[var(--fc-elevated)] flex items-center justify-between gap-4 text-xs">
+        <div className="shrink-0 px-4 py-2 border-b border-[var(--fc-border)] bg-[var(--fc-elevated)] flex items-center justify-between gap-4 text-xs">
           <div className="flex items-center gap-2 min-w-0">
-            <Download className="w-3.5 h-3.5 text-[var(--fc-accent)] shrink-0" />
+            <Download className="w-3.5 h-3.5 text-[var(--fc-text)] shrink-0" />
             <span className="font-medium text-[var(--fc-text)] whitespace-nowrap shrink-0">
-              New ForgeCode Local build available
+              Update available
             </span>
             <span className="font-mono tabular-nums text-[var(--fc-muted)] truncate">
-              {[
-                `v${updateInfo.latestVersion || updateInfo.currentVersion}`,
-                updateInfo.assetName,
-              ]
-                .filter(Boolean)
-                .join(' · ')}
+              v{updateInfo.latestVersion || updateInfo.currentVersion}
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setShowUpdateModal(true)}
-              className="px-2.5 py-1 rounded border border-[var(--fc-border)] text-[var(--fc-text)] hover:border-[var(--fc-accent)] transition-colors whitespace-nowrap shrink-0"
+              onClick={() => openSettings('workspace')}
+              className="px-2.5 py-1 rounded border border-[var(--fc-border)] text-[var(--fc-text)] hover:bg-[var(--fc-surface)] transition-colors whitespace-nowrap shrink-0"
             >
               Details
             </button>
-            {updateInfo.isDesktop && (
-              <button
-                type="button"
-                onClick={handleInstallAppUpdate}
-                disabled={isInstallingUpdate}
-                className="px-3 py-1 rounded font-medium bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] hover:opacity-90 disabled:opacity-50 transition-opacity whitespace-nowrap shrink-0"
-              >
-                {isInstallingUpdate ? 'Installing Update...' : 'Update & Restart'}
-              </button>
-            )}
             <button
               type="button"
               onClick={() => setUpdatePromptDismissed(true)}
-              title="Dismiss update notification"
+              aria-label="Dismiss update notification"
               className="p-1 text-[var(--fc-muted)] hover:text-[var(--fc-text)] transition-colors"
             >
               <X className="w-3.5 h-3.5" />
@@ -1138,150 +1430,166 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Three-Pane Desktop IDE */}
+      {/* Main Codex Workspace */}
       <div className="flex-1 flex min-h-0">
-        <FileSidebar
-          workspaceName={workspaceInfo.name}
-          workspaceRoot={workspaceInfo.rootPath}
-          hasWorkspace={workspaceInfo.hasWorkspace}
-          tree={fileTree}
-          activeFilePath={activeTabPath}
-          vectorStats={vectorStats}
-          isIndexing={isIndexing}
-          onSelectFile={(p) => openFile(p)}
-          onCreateFile={handleCreateFile}
-          onDeleteFile={handleDeleteFile}
-          onOpenWorkspacePath={handleOpenWorkspacePath}
-          onIndexWorkspace={handleIndexWorkspace}
-          onSearchVectors={handleSearchVectors}
-          onOpenFileAtLine={(p, line) => openFile(p, line)}
-          appVersion={updateInfo?.currentVersion || '0.1.0'}
-          updateInfo={updateInfo}
-          isCheckingUpdates={isCheckingUpdates}
-          onCheckUpdates={() => checkForUpdates(false)}
-          onOpenUpdateModal={() => setShowUpdateModal(true)}
-        />
+        {sidebarOpen && (
+          <RecentChatsSidebar
+            sessions={sessionSummaries}
+            activeSessionId={activeSessionId}
+            workspaceName={workspaceInfo.name}
+            workspaceRoot={workspaceInfo.rootPath}
+            hasWorkspace={workspaceInfo.hasWorkspace}
+            fileCount={workspaceInfo.fileCount}
+            updateInfo={updateInfo}
+            appVersion={updateInfo?.currentVersion || '0.1.0'}
+            onNewChat={handleNewChat}
+            onSelectSession={handleSelectSession}
+            onRenameSession={handleRenameSession}
+            onDeleteSession={handleDeleteSession}
+            onOpenWorkspacePath={handleOpenWorkspacePath}
+            onOpenSettings={(tab) => openSettings(tab)}
+            onCollapseSidebar={() => setSidebarOpen(false)}
+          />
+        )}
 
-        <main className="flex-1 flex flex-col min-w-0 min-h-0">
-          {centerView === 'editor' && (
-            <CodeEditorPane
-              tabs={openTabs}
-              activeTabPath={activeTabPath}
-              highlightLine={highlightLine}
-              onSelectTab={(p) => {
-                setActiveTabPath(p);
-                setHighlightLine(null);
-              }}
-              onCloseTab={(p) => {
-                setOpenTabs((prev) => {
-                  const next = prev.filter((t) => t.path !== p);
-                  if (activeTabPath === p) {
-                    setActiveTabPath(next[next.length - 1]?.path ?? null);
-                  }
-                  return next;
-                });
-              }}
-              onChangeContent={(p, nextContent) => {
-                setOpenTabs((prev) =>
-                  prev.map((t) => (t.path === p ? { ...t, content: nextContent } : t)),
-                );
-              }}
-              onSaveFile={handleSaveFile}
-            />
-          )}
+        <main className="flex-1 flex min-w-0 min-h-0">
+          <AgentPanel
+            ollamaStatus={ollamaStatus}
+            selectedModel={selectedModel}
+            onChangeModel={(m) => {
+              setSelectedModel(m);
+              if (ollamaStatus.connected) {
+                warmupOllama(ollamaStatus.baseUrl || ollamaUrl, m, contextLength);
+              }
+            }}
+            contextLength={contextLength}
+            autoApplyEdits={autoApplyEdits}
+            autoRunTerminal={autoRunTerminal}
+            useVectorRag={useVectorRag}
+            activeFilePath={activeTabPath}
+            workspaceName={workspaceInfo.name}
+            hasWorkspace={workspaceInfo.hasWorkspace}
+            messages={messages}
+            isStreaming={isStreaming}
+            pendingDiffCount={pendingDiffCount}
+            pendingTerminalCount={pendingTerminalCount}
+            onSendPrompt={handleSendPrompt}
+            onStopStream={handleStopStream}
+            onOpenDiffView={() => openWorkbenchTab('diffs')}
+            onOpenTerminalView={() => openWorkbenchTab('terminal')}
+            onOpenSettings={(tab) => openSettings(tab)}
+            onRunTerminalCommand={(cmd) => {
+              handleRunTerminalCommand(cmd);
+              openWorkbenchTab('terminal');
+            }}
+          />
 
-          {centerView === 'diffs' && (
-            <DiffReviewerPane
-              proposals={diffProposals}
-              onApplyProposal={handleApplyProposal}
-              onRejectProposal={handleRejectProposal}
-            />
-          )}
-
-          {centerView === 'terminal' && (
-            <TerminalPane
-              workspaceRoot={workspaceInfo.rootPath}
-              proposals={terminalProposals}
-              entries={terminalHistory}
-              isRunning={isRunningCommand}
-              onRunCommand={handleRunTerminalCommand}
-              onRejectProposal={handleRejectTerminalProposal}
-              onClearHistory={() => setTerminalHistory([])}
-            />
-          )}
-
-          {centerView === 'preview' && (
-            <LivePreviewPane
-              hasHtmlPreview={workspaceInfo.hasHtmlPreview}
-              previewEntry={workspaceInfo.previewEntry}
-              previewRevision={previewRevision}
-              onRefresh={() => setPreviewRevision((r) => r + 1)}
-            />
-          )}
-
-          {centerView === 'vector' && (
-            <VectorIndexPane
-              stats={vectorStats}
-              isIndexing={isIndexing}
-              onIndexWorkspace={handleIndexWorkspace}
-              onSearchVectors={handleSearchVectors}
-              onOpenFileAtLine={(p, line) => openFile(p, line)}
-            />
-          )}
+          <WorkbenchDrawer
+            open={drawerOpen}
+            activeTab={drawerTab}
+            onChangeTab={setDrawerTab}
+            onClose={() => setDrawerOpen(false)}
+            workspaceInfo={workspaceInfo}
+            fileTree={fileTree}
+            onOpenWorkspacePath={handleOpenWorkspacePath}
+            onSelectFile={(p) => openFile(p)}
+            onCreateFile={handleCreateFile}
+            onDeleteFile={handleDeleteFile}
+            openTabs={openTabs}
+            activeTabPath={activeTabPath}
+            highlightLine={highlightLine}
+            onSelectEditorTab={(p) => {
+              setActiveTabPath(p);
+              setHighlightLine(null);
+            }}
+            onCloseEditorTab={(p) => {
+              setOpenTabs((prev) => {
+                const next = prev.filter((t) => t.path !== p);
+                if (activeTabPath === p) {
+                  setActiveTabPath(next[next.length - 1]?.path ?? null);
+                }
+                return next;
+              });
+            }}
+            onChangeEditorContent={(p, nextContent) => {
+              setOpenTabs((prev) =>
+                prev.map((t) => (t.path === p ? { ...t, content: nextContent } : t)),
+              );
+            }}
+            onSaveFile={handleSaveFile}
+            diffProposals={diffProposals}
+            pendingDiffCount={pendingDiffCount}
+            onApplyProposal={handleApplyProposal}
+            onRejectProposal={handleRejectProposal}
+            terminalProposals={terminalProposals}
+            terminalHistory={terminalHistory}
+            pendingTerminalCount={pendingTerminalCount}
+            isRunningCommand={isRunningCommand}
+            onRunCommand={handleRunTerminalCommand}
+            onRejectTerminalProposal={handleRejectTerminalProposal}
+            onClearTerminalHistory={() => setTerminalHistory([])}
+            previewRevision={previewRevision}
+            onRefreshPreview={() => setPreviewRevision((r) => r + 1)}
+            ollamaUrl={ollamaUrl}
+            selectedModel={selectedModel}
+            onWorkspaceFilesChanged={() => loadWorkspace()}
+            vectorStats={vectorStats}
+            isIndexing={isIndexing}
+            onIndexWorkspace={handleIndexWorkspace}
+            onSearchVectors={handleSearchVectors}
+            onOpenFileAtLine={(p, line) => openFile(p, line)}
+          />
         </main>
-
-        <AgentPanel
-          ollamaUrl={ollamaUrl}
-          onChangeOllamaUrl={(url) => setOllamaUrl(url)}
-          ollamaStatus={ollamaStatus}
-          selectedModel={selectedModel}
-          onChangeModel={(m) => {
-            setSelectedModel(m);
-            if (ollamaStatus.connected) {
-              warmupOllama(ollamaStatus.baseUrl || ollamaUrl, m, contextLength);
-            }
-          }}
-          embeddingModel={embeddingModel}
-          onChangeEmbeddingModel={(m) => setEmbeddingModel(m)}
-          contextLength={contextLength}
-          onChangeContextLength={(ctx) => setContextLength(ctx)}
-          sampling={sampling}
-          onChangeSampling={(next) => setSampling(next)}
-          onResetSampling={() => setSampling(DEFAULT_SAMPLING)}
-          isWarmingModel={isWarmingModel}
-          warmedModel={warmedModel}
-          onWarmupModel={() =>
-            warmupOllama(ollamaStatus.baseUrl || ollamaUrl, selectedModel, contextLength, sampling)
-          }
-          useVectorRag={useVectorRag}
-          onToggleVectorRag={() => setUseVectorRag((v) => !v)}
-          autoApplyEdits={autoApplyEdits}
-          onToggleAutoApplyEdits={() => setAutoApplyEdits((v) => !v)}
-          autoRunTerminal={autoRunTerminal}
-          onToggleAutoRunTerminal={() => setAutoRunTerminal((v) => !v)}
-          activeFilePath={activeTabPath}
-          messages={messages}
-          isStreaming={isStreaming}
-          pendingDiffCount={pendingDiffCount}
-          pendingTerminalCount={pendingTerminalCount}
-          onRefreshOllama={() => refreshOllama(ollamaUrl)}
-          onSendPrompt={handleSendPrompt}
-          onStopStream={handleStopStream}
-          onOpenDiffView={() => setCenterView('diffs')}
-          onOpenTerminalView={() => setCenterView('terminal')}
-          onRunTerminalCommand={(cmd) => {
-            handleRunTerminalCommand(cmd);
-            setCenterView('terminal');
-          }}
-        />
       </div>
 
-      {/* Live Theme Customizer Drawer */}
-      <ThemeCustomizerDrawer
-        open={themeDrawerOpen}
+      {/* Unified Categorized Settings Modal */}
+      <SettingsModal
+        open={settingsOpen}
+        initialTab={settingsTab}
+        onClose={() => setSettingsOpen(false)}
+        ollamaUrl={ollamaUrl}
+        onChangeOllamaUrl={(url) => setOllamaUrl(url)}
+        ollamaStatus={ollamaStatus}
+        selectedModel={selectedModel}
+        onChangeModel={(m) => {
+          setSelectedModel(m);
+          if (ollamaStatus.connected) {
+            warmupOllama(ollamaStatus.baseUrl || ollamaUrl, m, contextLength);
+          }
+        }}
+        embeddingModel={embeddingModel}
+        onChangeEmbeddingModel={(m) => setEmbeddingModel(m)}
+        contextLength={contextLength}
+        onChangeContextLength={(ctx) => setContextLength(ctx)}
+        sampling={sampling}
+        onChangeSampling={(next) => setSampling(next)}
+        onResetSampling={() => setSampling(DEFAULT_SAMPLING)}
+        isWarmingModel={isWarmingModel}
+        warmedModel={warmedModel}
+        onWarmupModel={() =>
+          warmupOllama(ollamaStatus.baseUrl || ollamaUrl, selectedModel, contextLength, sampling)
+        }
+        onRefreshOllama={() => refreshOllama(ollamaUrl)}
+        autoApplyEdits={autoApplyEdits}
+        onToggleAutoApplyEdits={() => setAutoApplyEdits((v) => !v)}
+        autoRunTerminal={autoRunTerminal}
+        onToggleAutoRunTerminal={() => setAutoRunTerminal((v) => !v)}
+        useVectorRag={useVectorRag}
+        onToggleVectorRag={() => setUseVectorRag((v) => !v)}
+        workspaceRoot={workspaceInfo.rootPath}
+        workspaceName={workspaceInfo.name}
+        hasWorkspace={workspaceInfo.hasWorkspace}
+        onOpenWorkspacePath={handleOpenWorkspacePath}
+        vectorStats={vectorStats}
+        isIndexing={isIndexing}
+        onIndexWorkspace={handleIndexWorkspace}
+        updateInfo={updateInfo}
+        isCheckingUpdates={isCheckingUpdates}
+        isInstallingUpdate={isInstallingUpdate}
+        onCheckUpdates={() => checkForUpdates(false)}
+        onInstallAppUpdate={handleInstallAppUpdate}
         activeTheme={activeTheme}
         presets={allPresets}
-        onClose={() => setThemeDrawerOpen(false)}
         onSelectPreset={(preset) => setActiveTheme(preset)}
         onUpdateToken={(key: keyof ThemeTokens, value: string) =>
           setActiveTheme((prev) => ({
@@ -1298,95 +1606,8 @@ export default function App() {
         }
         onSaveCustomTheme={handleSaveCustomTheme}
         onImportTheme={handleImportTheme}
-        onResetDefault={() => setActiveTheme(BUILTIN_THEME_PRESETS[0])}
+        onResetThemeDefault={() => setActiveTheme(BUILTIN_THEME_PRESETS[0])}
       />
-
-      {/* Update Confirmation Modal */}
-      {showUpdateModal && updateInfo && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="update-dialog-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-        >
-          <div className="w-full max-w-md rounded-xl border border-[var(--fc-border)] bg-[var(--fc-surface)] p-5 space-y-4 shadow-2xl">
-            <div className="flex items-start justify-between gap-3">
-              <div className="space-y-1">
-                <h2
-                  id="update-dialog-title"
-                  className="font-display text-base font-semibold text-[var(--fc-text)]"
-                >
-                  {updateInfo.releaseName || `ForgeCode Local v${updateInfo.latestVersion}`}
-                </h2>
-                <p className="text-xs font-mono tabular-nums text-[var(--fc-muted)]">
-                  Installed v{updateInfo.currentVersion} · Available v{updateInfo.latestVersion}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowUpdateModal(false)}
-                className="p-1 text-[var(--fc-muted)] hover:text-[var(--fc-text)]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {updateInfo.assetName && (
-              <p className="text-xs font-mono text-[var(--fc-muted)] break-all">
-                Installer package: {updateInfo.assetName}
-              </p>
-            )}
-
-            {updateInfo.releaseNotes && (
-              <div className="max-h-40 overflow-y-auto p-3 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-canvas)] text-xs text-[var(--fc-text)] whitespace-pre-wrap">
-                {updateInfo.releaseNotes}
-              </div>
-            )}
-
-            {!updateInfo.isDesktop && (
-              <p className="text-xs text-[var(--fc-muted)] leading-relaxed">
-                You are currently viewing the web preview. Automatic silent installation runs inside the installed Windows ForgeCode Local application.
-              </p>
-            )}
-
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowUpdateModal(false);
-                  setUpdatePromptDismissed(true);
-                }}
-                className="px-3.5 py-2 text-xs font-medium rounded-lg border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-[var(--fc-text)] whitespace-nowrap"
-              >
-                Later
-              </button>
-              {updateInfo.isDesktop ? (
-                <button
-                  type="button"
-                  onClick={handleInstallAppUpdate}
-                  disabled={isInstallingUpdate || !updateInfo.downloadUrl}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  {isInstallingUpdate ? 'Downloading & Installing...' : 'Update & Restart Now'}
-                </button>
-              ) : (
-                updateInfo.downloadUrl && (
-                  <a
-                    href={updateInfo.downloadUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-[var(--fc-accent)] text-[var(--fc-accent-fg)] hover:opacity-90 whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    Download Setup (.exe)
-                  </a>
-                )
-              )}
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Non-blocking Toast Confirmation */}
       {toastMessage && (

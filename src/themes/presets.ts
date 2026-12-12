@@ -2,6 +2,27 @@ import type { ThemePreset } from '../types/ide';
 
 export const BUILTIN_THEME_PRESETS: ThemePreset[] = [
   {
+    id: 'codex-slate',
+    name: 'Codex Slate',
+    isDark: true,
+    editorFontSize: 13,
+    tokens: {
+      canvas: '#0B0D10',
+      surface: '#12151B',
+      elevated: '#181C24',
+      border: '#222730',
+      text: '#F1F5F9',
+      muted: '#8C96A6',
+      accent: '#F8FAFC',
+      accentFg: '#0B0D10',
+      synKeyword: '#E2E8F0',
+      synString: '#86EFAC',
+      synFunction: '#93C5FD',
+      synComment: '#64748B',
+      synType: '#CBD5E1',
+    },
+  },
+  {
     id: 'obsidian-forge',
     name: 'Obsidian Forge',
     isDark: true,
