@@ -1,7 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import type { FileNode, WorkspaceInfo } from '../src/types/ide.js';
+import type { FileNode, WorkspaceInfo } from '../src/types/ide.ts';
 
 let currentWorkspaceRoot: string | null = null;
 
@@ -46,7 +46,7 @@ export function setWorkspaceRoot(requestedPath: string): WorkspaceInfo {
   if (!stat.isDirectory()) {
     throw new Error(`Path is not a directory: ${resolved}`);
   }
-  currentWorkspaceRoot = resolved;
+  currentWorkspaceRoot = fs.realpathSync(resolved);
   return getWorkspaceInfo();
 }
 
@@ -61,7 +61,7 @@ export function initWorkspaceProject(
       .replace(/^-+|-+$/g, '') || 'my-project';
   const baseDir =
     parentDir && fs.existsSync(parentDir)
-      ? parentDir
+      ? path.resolve(parentDir)
       : path.join(os.homedir(), 'ForgeProjects');
 
   const targetDir = path.join(baseDir, cleanName);
@@ -71,26 +71,53 @@ export function initWorkspaceProject(
 }
 
 export function createFolderSafe(relativePath: string): string {
-  if (!currentWorkspaceRoot) {
-    initWorkspaceProject('my-project');
-  }
   const root = requireWorkspaceRoot();
   const target = resolveConfinedPath(relativePath, root);
   fs.mkdirSync(target, { recursive: true });
   return path.relative(root, target).split(path.sep).join('/');
 }
 
+function assertRealPathInsideRoot(candidatePath: string, realRoot: string): void {
+  // Walk up until we find an existing path to resolve symlinks safely
+  let probe = candidatePath;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) {
+      break;
+    }
+    probe = parent;
+  }
+
+  if (fs.existsSync(probe)) {
+    const realExisting = fs.realpathSync(probe);
+    if (
+      realExisting !== realRoot &&
+      !realExisting.startsWith(realRoot + path.sep)
+    ) {
+      throw new Error('Access denied: symlink target escapes workspace root.');
+    }
+  }
+}
+
 export function resolveConfinedPath(relativePath: string, root?: string | null): string {
-  const activeRoot = root ?? (currentWorkspaceRoot || initWorkspaceProject('my-project').info.rootPath);
-  const cleanRel = relativePath.replace(/^[/\\]+/, '');
-  const resolvedRoot = path.resolve(activeRoot);
-  const resolvedTarget = path.resolve(resolvedRoot, cleanRel);
+  const activeRoot = root ?? requireWorkspaceRoot();
+  const resolvedRoot = fs.existsSync(activeRoot)
+    ? fs.realpathSync(path.resolve(activeRoot))
+    : path.resolve(activeRoot);
+
+  const trimmed = relativePath.trim();
+  const resolvedTarget = path.isAbsolute(trimmed)
+    ? path.resolve(trimmed)
+    : path.resolve(resolvedRoot, trimmed.replace(/^[/\\]+/, ''));
+
   if (
     resolvedTarget !== resolvedRoot &&
     !resolvedTarget.startsWith(resolvedRoot + path.sep)
   ) {
     throw new Error('Access denied: path escapes workspace root.');
   }
+
+  assertRealPathInsideRoot(resolvedTarget, resolvedRoot);
   return resolvedTarget;
 }
 
@@ -101,7 +128,13 @@ export function isTextCodeFile(filePath: string): boolean {
 }
 
 function walkDirectory(dirPath: string, rootPath: string, stats: { fileCount: number }): FileNode[] {
-  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
   const nodes: FileNode[] = [];
 
   for (const entry of entries) {
@@ -111,29 +144,49 @@ function walkDirectory(dirPath: string, rootPath: string, stats: { fileCount: nu
     const fullPath = path.join(dirPath, entry.name);
     const relPath = path.relative(rootPath, fullPath).split(path.sep).join('/');
 
-    if (entry.isDirectory()) {
-      const children = walkDirectory(fullPath, rootPath, stats);
-      nodes.push({
-        name: entry.name,
-        path: relPath,
-        type: 'directory',
-        children,
-      });
-    } else if (entry.isFile()) {
-      stats.fileCount += 1;
-      const fileStat = fs.statSync(fullPath);
-      let lines: number | undefined;
-      if (isTextCodeFile(entry.name) && fileStat.size < 512 * 1024) {
-        const content = fs.readFileSync(fullPath, 'utf-8');
-        lines = content.split(/\r?\n/).length;
+    // Skip symlinks that escape the workspace root
+    if (entry.isSymbolicLink()) {
+      try {
+        const real = fs.realpathSync(fullPath);
+        if (real !== rootPath && !real.startsWith(rootPath + path.sep)) {
+          continue;
+        }
+      } catch {
+        continue;
       }
-      nodes.push({
-        name: entry.name,
-        path: relPath,
-        type: 'file',
-        size: fileStat.size,
-        lines,
-      });
+    }
+
+    try {
+      const stat = fs.statSync(fullPath);
+      if (stat.isDirectory()) {
+        const children = walkDirectory(fullPath, rootPath, stats);
+        nodes.push({
+          name: entry.name,
+          path: relPath,
+          type: 'directory',
+          children,
+        });
+      } else if (stat.isFile()) {
+        stats.fileCount += 1;
+        let lines: number | undefined;
+        if (isTextCodeFile(entry.name) && stat.size < 512 * 1024) {
+          try {
+            const content = fs.readFileSync(fullPath, 'utf-8');
+            lines = content.split(/\r?\n/).length;
+          } catch {
+            // Skip line counting for unreadable files
+          }
+        }
+        nodes.push({
+          name: entry.name,
+          path: relPath,
+          type: 'file',
+          size: stat.size,
+          lines,
+        });
+      }
+    } catch {
+      // Skip broken symlinks or permission-restricted entries
     }
   }
 
@@ -172,10 +225,14 @@ export function getWorkspaceInfo(): WorkspaceInfo {
   const candidates = ['index.html', 'public/index.html', 'dist/index.html'];
   let previewEntry: string | null = null;
   for (const candidate of candidates) {
-    const full = resolveConfinedPath(candidate, currentWorkspaceRoot);
-    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-      previewEntry = candidate;
-      break;
+    try {
+      const full = resolveConfinedPath(candidate, currentWorkspaceRoot);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        previewEntry = candidate;
+        break;
+      }
+    } catch {
+      // Skip invalid candidate
     }
   }
 
@@ -220,25 +277,45 @@ export function deleteFileSafe(relativePath: string): void {
   fs.rmSync(target, { recursive: true, force: true });
 }
 
-export function listAllCodeFilePaths(dirPath?: string): string[] {
-  const baseRoot = dirPath ?? currentWorkspaceRoot;
-  if (!baseRoot || !fs.existsSync(baseRoot)) {
+export function listAllCodeFilePaths(dirPath?: string, rootOverride?: string): string[] {
+  const activeRoot = rootOverride ?? currentWorkspaceRoot;
+  const baseRoot = dirPath ?? activeRoot;
+  if (!baseRoot || !activeRoot || !fs.existsSync(baseRoot)) {
     return [];
   }
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(baseRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
   const results: string[] = [];
-  const entries = fs.readdirSync(baseRoot, { withFileTypes: true });
   for (const entry of entries) {
     if (IGNORED_DIRS.has(entry.name)) {
       continue;
     }
     const full = path.join(baseRoot, entry.name);
-    if (entry.isDirectory()) {
-      results.push(...listAllCodeFilePaths(full));
-    } else if (entry.isFile() && isTextCodeFile(entry.name) && currentWorkspaceRoot) {
-      const stat = fs.statSync(full);
-      if (stat.size <= 256 * 1024) {
-        results.push(path.relative(currentWorkspaceRoot, full).split(path.sep).join('/'));
+    if (entry.isSymbolicLink()) {
+      try {
+        const real = fs.realpathSync(full);
+        if (real !== activeRoot && !real.startsWith(activeRoot + path.sep)) {
+          continue;
+        }
+      } catch {
+        continue;
       }
+    }
+    try {
+      const stat = fs.statSync(full);
+      if (stat.isDirectory()) {
+        results.push(...listAllCodeFilePaths(full, activeRoot));
+      } else if (stat.isFile() && isTextCodeFile(entry.name) && stat.size <= 256 * 1024) {
+        results.push(path.relative(activeRoot, full).split(path.sep).join('/'));
+      }
+    } catch {
+      // Skip unreadable entries
     }
   }
   return results;

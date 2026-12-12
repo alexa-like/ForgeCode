@@ -19,6 +19,7 @@ import {
   ShieldCheck,
   Square,
   Terminal,
+  Trash2,
   Wrench,
   Zap,
 } from 'lucide-react';
@@ -54,6 +55,7 @@ interface AgentPanelProps {
   onRefreshOllama: () => void;
   onSendPrompt: (prompt: string) => void;
   onStopStream: () => void;
+  onClearChat?: () => void;
   onOpenDiffView: () => void;
   onOpenTerminalView: () => void;
   onRunTerminalCommand?: (command: string) => void;
@@ -374,6 +376,7 @@ export function AgentPanel({
   onRefreshOllama,
   onSendPrompt,
   onStopStream,
+  onClearChat,
   onOpenDiffView,
   onOpenTerminalView,
   onRunTerminalCommand,
@@ -457,6 +460,16 @@ export function AgentPanel({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            {onClearChat && messages.length > 0 && !isStreaming && (
+              <button
+                type="button"
+                onClick={onClearChat}
+                title="Clear conversation history"
+                className="p-1.5 rounded border border-[var(--fc-border)] text-[var(--fc-muted)] hover:text-red-400 hover:bg-[var(--fc-elevated)] transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={onRefreshOllama}
@@ -655,10 +668,10 @@ export function AgentPanel({
             <div className="pt-2 border-t border-[var(--fc-border)] text-[11px] text-[var(--fc-muted)] space-y-1">
               <p className="flex items-center gap-1.5 text-[var(--fc-text)] font-medium">
                 <ShieldCheck className="w-3.5 h-3.5 text-[var(--fc-accent)]" />
-                Windows Persistent 64k Context
+                Persistent 64k Context Tip
               </p>
               <code className="block p-1.5 rounded bg-[var(--fc-surface)] font-mono text-[11px] text-[var(--fc-muted)] break-all">
-                setx OLLAMA_CONTEXT_LENGTH 64000
+                OLLAMA_CONTEXT_LENGTH=64000 (macOS/Linux) · setx OLLAMA_CONTEXT_LENGTH 64000 (Windows)
               </code>
             </div>
           </div>

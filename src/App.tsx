@@ -33,6 +33,7 @@ const STORAGE_THEME_KEY = 'forgecode-active-theme';
 const STORAGE_CUSTOM_THEMES_KEY = 'forgecode-custom-themes';
 const STORAGE_AGENT_SETTINGS_KEY = 'forgecode-agent-settings';
 const STORAGE_LAST_WORKSPACE_KEY = 'forgecode-last-workspace';
+const STORAGE_SESSION_KEY = 'forgecode-session-state';
 
 const DEFAULT_SAMPLING: OllamaSamplingConfig = {
   temperature: 0.2,
@@ -46,6 +47,35 @@ interface SavedAgentSettings {
   embeddingModel: string;
   contextLength: number;
   sampling: OllamaSamplingConfig;
+  useVectorRag: boolean;
+  autoApplyEdits: boolean;
+  autoRunTerminal: boolean;
+}
+
+interface SavedSessionState {
+  messages: AgentMessage[];
+  diffProposals: DiffProposal[];
+  terminalHistory: TerminalEntry[];
+}
+
+function loadSavedSession(): SavedSessionState {
+  const empty: SavedSessionState = {
+    messages: [],
+    diffProposals: [],
+    terminalHistory: [],
+  };
+  try {
+    const raw = localStorage.getItem(STORAGE_SESSION_KEY);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<SavedSessionState>;
+    return {
+      messages: Array.isArray(parsed.messages) ? parsed.messages.slice(-40) : [],
+      diffProposals: Array.isArray(parsed.diffProposals) ? parsed.diffProposals.slice(0, 30) : [],
+      terminalHistory: Array.isArray(parsed.terminalHistory) ? parsed.terminalHistory.slice(0, 40) : [],
+    };
+  } catch {
+    return empty;
+  }
 }
 
 function loadSavedAgentSettings(): SavedAgentSettings {
@@ -55,6 +85,9 @@ function loadSavedAgentSettings(): SavedAgentSettings {
     embeddingModel: 'nomic-embed-text',
     contextLength: 16384,
     sampling: DEFAULT_SAMPLING,
+    useVectorRag: true,
+    autoApplyEdits: false,
+    autoRunTerminal: false,
   };
   try {
     const raw = localStorage.getItem(STORAGE_AGENT_SETTINGS_KEY);
@@ -79,6 +112,9 @@ function loadSavedAgentSettings(): SavedAgentSettings {
             ? parsed.sampling.repeatPenalty
             : DEFAULT_SAMPLING.repeatPenalty,
       },
+      useVectorRag: typeof parsed.useVectorRag === 'boolean' ? parsed.useVectorRag : defaults.useVectorRag,
+      autoApplyEdits: typeof parsed.autoApplyEdits === 'boolean' ? parsed.autoApplyEdits : defaults.autoApplyEdits,
+      autoRunTerminal: typeof parsed.autoRunTerminal === 'boolean' ? parsed.autoRunTerminal : defaults.autoRunTerminal,
     };
   } catch {
     return defaults;
@@ -120,6 +156,7 @@ function detectLanguage(filePath: string): string {
 
 export default function App() {
   const [savedAgent] = useState<SavedAgentSettings>(loadSavedAgentSettings);
+  const [savedSession] = useState<SavedSessionState>(loadSavedSession);
   const [centerView, setCenterView] = useState<CenterView>('editor');
   const [workspaceInfo, setWorkspaceInfo] = useState<WorkspaceInfo>({
     rootPath: '',
@@ -129,12 +166,16 @@ export default function App() {
     hasHtmlPreview: false,
     previewEntry: null,
   });
+  const workspaceInfoRef = useRef<WorkspaceInfo>(workspaceInfo);
+  workspaceInfoRef.current = workspaceInfo;
   const [fileTree, setFileTree] = useState<FileNode[]>([]);
   const [openTabs, setOpenTabs] = useState<OpenTab[]>([]);
+  const openTabsRef = useRef<OpenTab[]>(openTabs);
+  openTabsRef.current = openTabs;
   const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
   const [highlightLine, setHighlightLine] = useState<number | null>(null);
 
-  const [diffProposals, setDiffProposals] = useState<DiffProposal[]>([]);
+  const [diffProposals, setDiffProposals] = useState<DiffProposal[]>(savedSession.diffProposals);
   const [previewRevision, setPreviewRevision] = useState<number>(1);
 
   const [ollamaUrl, setOllamaUrl] = useState<string>(savedAgent.ollamaUrl);
@@ -159,17 +200,17 @@ export default function App() {
   });
   const [isIndexing, setIsIndexing] = useState<boolean>(false);
 
-  const [useVectorRag, setUseVectorRag] = useState<boolean>(true);
-  const [autoApplyEdits, setAutoApplyEdits] = useState<boolean>(true);
-  const [autoRunTerminal, setAutoRunTerminal] = useState<boolean>(true);
+  const [useVectorRag, setUseVectorRag] = useState<boolean>(savedAgent.useVectorRag);
+  const [autoApplyEdits, setAutoApplyEdits] = useState<boolean>(savedAgent.autoApplyEdits);
+  const [autoRunTerminal, setAutoRunTerminal] = useState<boolean>(savedAgent.autoRunTerminal);
   const [contextLength, setContextLength] = useState<number>(savedAgent.contextLength);
   const [sampling, setSampling] = useState<OllamaSamplingConfig>(savedAgent.sampling);
   const [isWarmingModel, setIsWarmingModel] = useState<boolean>(false);
   const [warmedModel, setWarmedModel] = useState<string | null>(null);
   const [terminalProposals, setTerminalProposals] = useState<TerminalCommandProposal[]>([]);
-  const [terminalHistory, setTerminalHistory] = useState<TerminalEntry[]>([]);
+  const [terminalHistory, setTerminalHistory] = useState<TerminalEntry[]>(savedSession.terminalHistory);
   const [isRunningCommand, setIsRunningCommand] = useState<boolean>(false);
-  const [messages, setMessages] = useState<AgentMessage[]>([]);
+  const [messages, setMessages] = useState<AgentMessage[]>(savedSession.messages);
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
   const streamAbortRef = useRef<AbortController | null>(null);
   const pendingDeltaRef = useRef<string>('');
@@ -191,11 +232,16 @@ export default function App() {
   const [customThemes, setCustomThemes] = useState<ThemePreset[]>(loadCustomThemes);
   const [themeDrawerOpen, setThemeDrawerOpen] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToastMessage(msg);
-    setTimeout(() => {
+    toastTimerRef.current = window.setTimeout(() => {
       setToastMessage((curr) => (curr === msg ? null : curr));
+      toastTimerRef.current = null;
     }, 3200);
   }, []);
 
@@ -236,6 +282,9 @@ export default function App() {
       if (rafFlushRef.current !== null) {
         cancelAnimationFrame(rafFlushRef.current);
       }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
     };
   }, []);
 
@@ -256,18 +305,35 @@ export default function App() {
         embeddingModel,
         contextLength,
         sampling,
+        useVectorRag,
+        autoApplyEdits,
+        autoRunTerminal,
       };
       localStorage.setItem(STORAGE_AGENT_SETTINGS_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota issues
     }
-  }, [ollamaUrl, selectedModel, embeddingModel, contextLength, sampling]);
+  }, [ollamaUrl, selectedModel, embeddingModel, contextLength, sampling, useVectorRag, autoApplyEdits, autoRunTerminal]);
+
+  useEffect(() => {
+    if (isStreaming) return;
+    try {
+      const payload: SavedSessionState = {
+        messages: messages.slice(-40),
+        diffProposals: diffProposals.slice(0, 30),
+        terminalHistory: terminalHistory.slice(0, 40),
+      };
+      localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [messages, diffProposals, terminalHistory, isStreaming]);
 
   const openFile = useCallback(async (relPath: string, targetLine?: number) => {
     setHighlightLine(targetLine ?? null);
     setCenterView('editor');
 
-    const existing = openTabs.find((t) => t.path === relPath);
+    const existing = openTabsRef.current.find((t) => t.path === relPath);
     if (existing) {
       setActiveTabPath(relPath);
       return;
@@ -282,21 +348,24 @@ export default function App() {
       }
       const data = (await res.json()) as { path: string; content: string };
       const name = relPath.split('/').pop() || relPath;
-      setOpenTabs((prev) => [
-        ...prev,
-        {
-          path: relPath,
-          name,
-          content: data.content,
-          savedContent: data.content,
-          language: detectLanguage(relPath),
-        },
-      ]);
+      setOpenTabs((prev) => {
+        if (prev.some((t) => t.path === relPath)) return prev;
+        return [
+          ...prev,
+          {
+            path: relPath,
+            name,
+            content: data.content,
+            savedContent: data.content,
+            language: detectLanguage(relPath),
+          },
+        ];
+      });
       setActiveTabPath(relPath);
     } catch {
       showToast(`Failed to read ${relPath}`);
     }
-  }, [openTabs, showToast]);
+  }, [showToast]);
 
   const warmupOllama = useCallback(
     async (
@@ -401,7 +470,7 @@ export default function App() {
                 reopened.info.previewEntry ||
                 reopened.tree.find((n) => n.type === 'file')?.path ||
                 null;
-              if (firstFile && openTabs.length === 0) {
+              if (firstFile && openTabsRef.current.length === 0) {
                 await openFile(firstFile);
               }
               return;
@@ -420,13 +489,13 @@ export default function App() {
         data.info.previewEntry ||
         data.tree.find((n) => n.type === 'file')?.path ||
         null;
-      if (firstFile && openTabs.length === 0) {
+      if (firstFile && openTabsRef.current.length === 0) {
         await openFile(firstFile);
       }
     } catch {
       showToast('Failed to load workspace metadata.');
     }
-  }, [openFile, openTabs.length, showToast]);
+  }, [openFile, showToast]);
 
   const checkForUpdates = useCallback(
     async (silent = false) => {
@@ -920,8 +989,10 @@ export default function App() {
             } else if (ev.type === 'workspace_updated') {
               const info = (ev as unknown as { info?: WorkspaceInfo }).info;
               const tree = (ev as unknown as { tree?: FileNode[] }).tree;
+              const prevRoot = workspaceInfoRef.current.rootPath;
               if (info) {
                 setWorkspaceInfo(info);
+                workspaceInfoRef.current = info;
                 try {
                   localStorage.setItem(STORAGE_LAST_WORKSPACE_KEY, info.rootPath);
                 } catch {
@@ -930,7 +1001,9 @@ export default function App() {
               }
               if (tree) setFileTree(tree);
               setPreviewRevision((r) => r + 1);
-              showToast(`Agent created & opened project: ${info?.name || 'Workspace'}`);
+              if (info?.rootPath && info.rootPath !== prevRoot) {
+                showToast(`Opened project: ${info.name}`);
+              }
             } else if (ev.type === 'terminal_proposal' && ev.proposal) {
               const tProposal = ev.proposal as TerminalCommandProposal;
               setTerminalProposals((prev) => [tProposal, ...prev]);
@@ -952,7 +1025,7 @@ export default function App() {
                   {
                     id: `exec-${tProposal.id}`,
                     command: tProposal.command,
-                    cwd: workspaceInfo.rootPath,
+                    cwd: workspaceInfoRef.current.rootPath,
                     stdout: tProposal.stdout || '',
                     stderr: tProposal.stderr || '',
                     exitCode: tProposal.exitCode ?? null,
@@ -1001,6 +1074,18 @@ export default function App() {
   const handleStopStream = () => {
     streamAbortRef.current?.abort();
     setIsStreaming(false);
+  };
+
+  const handleClearSession = () => {
+    if (isStreaming) return;
+    setMessages([]);
+    setDiffProposals([]);
+    try {
+      localStorage.removeItem(STORAGE_SESSION_KEY);
+    } catch {
+      // Ignore
+    }
+    showToast('Cleared agent conversation and diff history.');
   };
 
   const handleSaveCustomTheme = (name: string) => {
@@ -1267,6 +1352,7 @@ export default function App() {
           onRefreshOllama={() => refreshOllama(ollamaUrl)}
           onSendPrompt={handleSendPrompt}
           onStopStream={handleStopStream}
+          onClearChat={handleClearSession}
           onOpenDiffView={() => setCenterView('diffs')}
           onOpenTerminalView={() => setCenterView('terminal')}
           onRunTerminalCommand={(cmd) => {

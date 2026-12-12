@@ -266,7 +266,7 @@ export function TerminalPane({
         className="px-5 py-3 border-t border-[var(--fc-border)] bg-[var(--fc-surface)] flex items-center gap-2.5"
       >
         <span className="font-mono text-xs font-semibold text-[var(--fc-accent)] shrink-0">
-          PS&gt;
+          $
         </span>
         <input
           type="text"

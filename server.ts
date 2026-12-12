@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import fs from 'fs';
 import os from 'os';
@@ -12,19 +13,19 @@ import {
   resolveConfinedPath,
   setWorkspaceRoot,
   writeFileSafe,
-} from './server/workspaceService.js';
+} from './server/workspaceService.ts';
 import {
   getVectorStats,
   indexWorkspaceToLanceDB,
   queryLanceDB,
-} from './server/vectorService.js';
+} from './server/vectorService.ts';
 import {
   checkOllamaStatus,
   runTerminalCommand,
   streamAgentTurn,
   validateLocalOllamaUrl,
   warmupOllamaModel,
-} from './server/agentService.js';
+} from './server/agentService.ts';
 
 const PORT = 3000;
 
@@ -488,6 +489,7 @@ async function bootstrap() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
+        allowedHosts: true,
         hmr: process.env.DISABLE_HMR !== 'true',
       },
       appType: 'spa',

@@ -219,7 +219,7 @@ export function FileSidebar({
               type="text"
               value={folderDraft}
               onChange={(e) => setFolderDraft(e.target.value)}
-              placeholder="C:\\Projects\\my-app"
+              placeholder="/path/to/project or C:\Projects\my-app"
               className="w-full px-2.5 py-1.5 text-xs font-mono rounded bg-[var(--fc-canvas)] border border-[var(--fc-border)] text-[var(--fc-text)] focus:outline-none focus:border-[var(--fc-accent)]"
             />
             <button
