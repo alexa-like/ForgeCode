@@ -160,8 +160,8 @@ export default function App() {
   const [isIndexing, setIsIndexing] = useState<boolean>(false);
 
   const [useVectorRag, setUseVectorRag] = useState<boolean>(true);
-  const [autoApplyEdits, setAutoApplyEdits] = useState<boolean>(false);
-  const [autoRunTerminal, setAutoRunTerminal] = useState<boolean>(false);
+  const [autoApplyEdits, setAutoApplyEdits] = useState<boolean>(true);
+  const [autoRunTerminal, setAutoRunTerminal] = useState<boolean>(true);
   const [contextLength, setContextLength] = useState<number>(savedAgent.contextLength);
   const [sampling, setSampling] = useState<OllamaSamplingConfig>(savedAgent.sampling);
   const [isWarmingModel, setIsWarmingModel] = useState<boolean>(false);

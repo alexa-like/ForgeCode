@@ -4,10 +4,13 @@ import {
   Bot,
   Check,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Copy,
+  Cpu,
   Database,
   FileDiff,
+  Layers,
   Play,
   RefreshCw,
   RotateCcw,
@@ -784,6 +787,131 @@ export function AgentPanel({
             Jump to latest
           </button>
         )}
+      </div>
+
+      {/* Agent Step-by-Step Task Breakdown & Reasoning Timeline */}
+      {messages.length > 0 && (
+        <div className="border-t border-[var(--fc-border)] bg-[var(--fc-canvas)] text-xs">
+          <details className="group">
+            <summary className="flex items-center justify-between px-3 py-2 cursor-pointer select-none text-[11px] font-medium text-[var(--fc-text)] hover:bg-[var(--fc-elevated)] transition-colors">
+              <div className="flex items-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-[var(--fc-accent)]" />
+                <span>Agent Reasoning &amp; Subtasks ({messages.filter((m) => m.role === 'assistant').length} turns)</span>
+              </div>
+              <ChevronRight className="w-3.5 h-3.5 text-[var(--fc-muted)] group-open:rotate-90 transition-transform" />
+            </summary>
+            <div className="px-3 pb-2.5 pt-1 space-y-2 border-t border-[var(--fc-border)]/50 max-h-48 overflow-y-auto">
+              <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--fc-text)] bg-[var(--fc-surface)] px-2 py-1 rounded border border-[var(--fc-border)]">
+                <span className={`w-2 h-2 rounded-full ${isStreaming ? 'bg-[var(--fc-accent)] animate-pulse' : 'bg-emerald-500'} shrink-0`} />
+                <span className="truncate">
+                  {isStreaming ? 'Executing subtasks & file mutations...' : 'Task execution complete.'}
+                </span>
+              </div>
+              {messages.map((m, idx) => (
+                <div key={m.id || idx} className="space-y-1">
+                  <div className="text-[10px] font-mono text-[var(--fc-muted)] flex items-center justify-between">
+                    <span>Turn {idx + 1} ({m.role})</span>
+                    {typeof m.streamDurationMs === 'number' && (
+                      <span>{Math.round(m.streamDurationMs)}ms</span>
+                    )}
+                  </div>
+                  {m.toolTraces && m.toolTraces.length > 0 && (
+                    <div className="space-y-1 pl-2 border-l-2 border-[var(--fc-border)]">
+                      {m.toolTraces.map((tr) => (
+                        <div
+                          key={tr.id}
+                          className="flex flex-col gap-0.5 p-1.5 rounded bg-[var(--fc-surface)] border border-[var(--fc-border)] font-mono text-[10px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[var(--fc-accent)] font-semibold flex items-center gap-1">
+                              <Wrench className="w-3 h-3" />
+                              {tr.toolName}: {tr.inputSummary}
+                            </span>
+                            <span className="text-[var(--fc-muted)]">{tr.status}</span>
+                          </div>
+                          {tr.outputSummary && (
+                            <div className="text-[var(--fc-text)] truncate bg-[var(--fc-canvas)] px-1 py-0.5 rounded border border-[var(--fc-border)]">
+                              {tr.outputSummary}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </details>
+        </div>
+      )}
+
+      {/* Global 'Always Allow' / Auto-Execution Controls */}
+      <div className="px-3 py-2 border-t border-[var(--fc-border)] bg-[var(--fc-surface)] flex items-center justify-between text-xs">
+        <div className="flex items-center gap-1.5">
+          <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
+          <span className="text-[11px] font-medium text-[var(--fc-text)]">Always Allow (Global)</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleAutoApplyEdits}
+            className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+              autoApplyEdits
+                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
+                : 'bg-[var(--fc-canvas)] text-[var(--fc-muted)] border border-[var(--fc-border)]'
+            }`}
+          >
+            {autoApplyEdits ? 'Edits: Always Allow' : 'Edits: Manual Gate'}
+          </button>
+          <button
+            type="button"
+            onClick={onToggleAutoRunTerminal}
+            className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+              autoRunTerminal
+                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
+                : 'bg-[var(--fc-canvas)] text-[var(--fc-muted)] border border-[var(--fc-border)]'
+            }`}
+          >
+            {autoRunTerminal ? 'Terminal: Always Allow' : 'Terminal: Manual Gate'}
+          </button>
+        </div>
+      </div>
+
+      {/* Ollama Performance Monitoring Footer Widget */}
+      <div className="px-3 py-2 border-t border-[var(--fc-border)] bg-[var(--fc-surface)] flex items-center justify-between text-[11px] font-mono text-[var(--fc-muted)]">
+        <div className="flex items-center gap-2 truncate">
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              ollamaStatus.connected ? 'bg-emerald-500' : 'bg-red-500'
+            }`}
+          />
+          <span className="truncate text-[var(--fc-text)] font-semibold">
+            {selectedModel}
+          </span>
+          <span>({Math.round(contextLength / 1024)}k ctx)</span>
+        </div>
+        <div className="flex items-center gap-2.5 shrink-0 tabular-nums">
+          {(() => {
+            const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
+            const chars = lastAssistant?.streamChars || 0;
+            const durationMs = lastAssistant?.streamDurationMs || 0;
+            const ttft = lastAssistant?.ttftMs;
+            const tps =
+              chars > 0 && durationMs > 50
+                ? Math.max(1, Math.round((chars / 4) / (durationMs / 1000)))
+                : null;
+
+            return (
+              <>
+                {typeof ttft === 'number' && (
+                  <span>TTFT {(ttft / 1000).toFixed(2)}s</span>
+                )}
+                {tps !== null && <span className="text-[var(--fc-accent)] font-semibold">{tps} t/s</span>}
+                <span className="text-[var(--fc-muted)]">VRAM Local</span>
+              </>
+            );
+          })()}
+        </div>
       </div>
 
       {/* Composer */}
